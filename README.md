@@ -1,4 +1,4 @@
-# Reshape
+# Oakawol Calorie Tracker
 
 A dark, mobile-first nutrition tracker built with Expo SDK 55, React Native, Expo Router, and strict TypeScript. Runs on iOS, Android, and the web.
 
@@ -110,7 +110,3 @@ The adaptive estimate blends energy balance by 25%, caps changes at 150 kcal/day
 `app/` contains Expo Router routes and the responsive navigation shell; `client/` contains screens and visual components; `src/` contains persistent state, auth, and API services; `shared/` contains pure TypeScript domain logic; `supabase/` contains deployable SQL and the AI function; `tests/` contains unit and browser verification. `server/supabase/` is the authored backend source mirrored at the standard root Supabase CLI location.
 
 Food data: independently estimated Indian recipe nutrition (see data/README.md) and Open Food Facts (Open Database License). Food thumbnails: Unsplash. Built-in favorites and the initial diary are illustrative sample data.
-
-## Android
-
-This repository contains the Android build of Reshape. GitHub Actions builds an installable release APK from the Android APK workflow. Gemini BYOK is available in Profile settings. No Gemini key is built into the APK.
