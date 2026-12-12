@@ -1,0 +1,44 @@
+name: Android APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Check and test
+        run: |
+          npm run check
+          npm test
+      - name: Generate Android project
+        run: npx expo prebuild --platform android --no-install
+      - name: Build release APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Collect APK
+        run: |
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          test -n "$APK"
+          cp "$APK" Reshape-android.apk
+          sha256sum Reshape-android.apk > Reshape-android.apk.sha256
+          ls -lh Reshape-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reshape-android-apk
+          path: |
+            Reshape-android.apk
+            Reshape-android.apk.sha256
+          retention-days: 30
