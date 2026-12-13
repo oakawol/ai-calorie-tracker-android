@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - '.github/workflows/android-apk.yml'
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,18 +29,20 @@ jobs:
         run: npx expo prebuild --platform android --no-install
       - name: Build release APK
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon
-      - name: Collect APK
+        run: ./gradlew assembleRelease --console=plain
+      - name: Package APK
         run: |
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
           test -n "$APK"
-          cp "$APK" Reshape-android.apk
-          sha256sum Reshape-android.apk > Reshape-android.apk.sha256
-          ls -lh Reshape-android.apk
+          cp "$APK" "$RUNNER_TEMP/Oakawol-Calorie-Tracker.apk"
+          cd "$RUNNER_TEMP"
+          sha256sum Oakawol-Calorie-Tracker.apk > Oakawol-Calorie-Tracker.apk.sha256
+          ls -lh Oakawol-Calorie-Tracker.apk
+          "$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/aapt" dump badging Oakawol-Calorie-Tracker.apk | grep -E "package:|application-label:" | head -3
       - uses: actions/upload-artifact@v4
         with:
-          name: Reshape-android-apk
+          name: Oakawol-Calorie-Tracker-apk
           path: |
-            Reshape-android.apk
-            Reshape-android.apk.sha256
+            ${{ runner.temp }}/Oakawol-Calorie-Tracker.apk
+            ${{ runner.temp }}/Oakawol-Calorie-Tracker.apk.sha256
           retention-days: 30
