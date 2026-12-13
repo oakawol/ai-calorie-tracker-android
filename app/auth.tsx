@@ -4,7 +4,6 @@ import { router } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, ArrowUpRight, MailCheck, ShieldCheck, Sparkles } from 'lucide-react-native';
 import { useNutrition } from '../src/store';
-import { signInWithGoogle } from '../src/lib/oauth';
 import { hapticButtonPress, hapticDelete, hapticGoalCelebration, hapticTabSelect } from '../src/utils/haptics';
 import { Button, C, Card, Page, s } from '../client/ui';
 
@@ -52,11 +51,6 @@ export default function AuthScreen() {
           <Button title="Send a new code" secondary disabled={busy} onPress={() => void run(() => n.requestOtp(email), 'New code sent.')} />
         </>}
       {!!message && <Text accessibilityRole="alert" style={s.error}>{message}</Text>}
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><View style={{ flex: 1, height: 1, backgroundColor: C.line }} /><Text style={{ color: C.muted, fontSize: 11 }}>OR</Text><View style={{ flex: 1, height: 1, backgroundColor: C.line }} /></View>
-      <Button title="Continue with Google" secondary disabled={busy || !n.configured || !n.ready} onPress={() => void run(signInWithGoogle)} />
-      {!n.configured && <Text style={s.sub}>Google sign in needs the Google OAuth client configured for this build.</Text>}
-      <Button title="Continue with Apple" secondary disabled onPress={() => {}} />
-      <Text style={s.sub}>Apple sign in needs an Apple Developer Services ID and key. It will appear here once those are configured.</Text>
       {busy && <ActivityIndicator color={C.coral} />}
     </Card>
     <Pressable accessibilityRole="button" accessibilityLabel="Continue without an account" disabled={busy || !n.ready} onPress={() => { void hapticTabSelect(); router.replace('/onboarding'); }} style={{ alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 8, padding: 12 }}><Text style={{ color: C.text, fontSize: 13 }}>Continue without an account</Text><ArrowUpRight color={C.coral} size={15} /></Pressable>

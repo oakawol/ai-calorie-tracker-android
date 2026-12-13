@@ -11,6 +11,7 @@ import { supabase } from '../../src/lib/supabase';
 import PixelAvatar, { PIXEL_SPRITES, type PixelSpriteId } from '../PixelAvatar';
 import NativeIntegrationsCard from '../NativeIntegrationsCard';
 import { IntelligenceSettings } from '../IntelligenceSettings';
+import { AppUpdateCard } from '../AppUpdateCard';
 import { C, s, Page, Card, Heading, Button, Field } from '../ui';
 
 const HOME_NUTRIENTS = ['Protein', 'Fiber', 'Carbs', 'Fat', 'Sugar', 'Sodium', 'Iron', 'Calcium', 'Vitamin C', 'Vitamin D', 'Potassium', 'Magnesium'];
@@ -23,13 +24,16 @@ function ToggleRow({ label, detail, value, onChange }: { label: string; detail: 
         <Text style={{ color: C.text, fontWeight: '700' }}>{label}</Text>
         <Text style={s.sub}>{detail}</Text>
       </View>
-      <Switch
-        accessibilityLabel={label}
-        value={value}
-        onValueChange={(next) => { void hapticGoalCelebration(); onChange(next); }}
-        trackColor={{ true: C.coral, false: C.cardInner }}
-        thumbColor={C.text}
-      />
+      <View style={{ alignItems: 'center', gap: 3 }}>
+        <Switch
+          accessibilityLabel={label}
+          value={value}
+          onValueChange={(next) => { void hapticGoalCelebration(); onChange(next); }}
+          trackColor={{ true: '#2E7D32', false: C.cardInner }}
+          thumbColor={C.text}
+        />
+        <Text style={{ color: value ? '#2E7D32' : C.muted, fontSize: 12, fontWeight: '900' }}>{value ? 'On' : 'Off'}</Text>
+      </View>
     </View>
   );
 }
@@ -111,7 +115,7 @@ export default function SettingsScreen() {
   };
 
   const sections = useMemo(() => [
-    'Personal Info', 'App Settings', 'Body Fat Precision', 'Gemini API Key', 'Reset Password',
+    'Personal Info', 'App Settings', 'App Updates', 'Body Fat Precision', 'Gemini API Key', 'Reset Password',
     'Manage Subscription', 'Help and Support', 'Refer a Friend', 'Sources', 'About', 'Log Out',
   ], []);
   const visibleSections = sections.filter((section) => section.toLowerCase().includes(search.trim().toLowerCase())
@@ -284,6 +288,13 @@ export default function SettingsScreen() {
         </Card>
       )}
       {visibleSections.includes('App Settings') && openSection === 'App Settings' && <NativeIntegrationsCard />}
+
+      {visibleSections.includes('App Updates') && (
+        <>
+          <Card>{sectionHeader('App Updates')}</Card>
+          {openSection === 'App Updates' && <AppUpdateCard />}
+        </>
+      )}
 
       {visibleSections.includes('Body Fat Precision') && (
         <Card>
