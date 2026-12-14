@@ -8,7 +8,8 @@ import { THEME_OPTIONS, useAppTheme } from '../../src/theme/ThemeContext';
 import { hapticGoalCelebration, hapticTabSelect, hapticWheelTick } from '../../src/utils/haptics';
 import { setRemindersEnabled } from '../../src/services/notifications';
 import { supabase } from '../../src/lib/supabase';
-import PixelAvatar, { PIXEL_SPRITES, type PixelSpriteId } from '../PixelAvatar';
+import PixelAvatar from '../PixelAvatar';
+import { useUserPixelSprite } from '../PixelAvatarPicker';
 import ThemeLogo from '../ThemeLogo';
 import NativeIntegrationsCard from '../NativeIntegrationsCard';
 import { IntelligenceSettings } from '../IntelligenceSettings';
@@ -96,7 +97,7 @@ export default function SettingsScreen() {
   const [heightInput, setHeightInput] = useState(String(n.profile.height));
   const [bodyFat, setBodyFat] = useState(Math.round(n.profile.bodyFatPct ?? 20));
   const [resetEmail, setResetEmail] = useState(n.user?.email ?? '');
-  const spriteId = PIXEL_SPRITES.some((item) => item.id === n.profile.avatarId) ? (n.profile.avatarId as PixelSpriteId) : undefined;
+  const { spriteId } = useUserPixelSprite(n.user?.id ?? n.profile.displayName, n.profile.avatarId);
 
   useEffect(() => {
     void AsyncStorage.getItem(LOCAL_KEY).then((raw) => {
@@ -251,7 +252,7 @@ export default function SettingsScreen() {
               </View>
               <ToggleRow
                 label="Dynamic Calories"
-                detail="Adjusts your eating target with daily activity and workout burn."
+                detail="Adjusts your eating target with daily steps and activity."
                 value={settings.dynamicCalories}
                 onChange={(dynamicCalories) => { void n.updateAppSettings({ dynamicCalories }); void n.updateProfile({ dynamicCalories }); }}
               />
@@ -284,7 +285,7 @@ export default function SettingsScreen() {
               <Text style={s.sub}>Reminder times follow the built in meal and water schedule. Waking and sleeping times guide quiet hours as scheduling support lands.</Text>
 
               <Text style={[s.label, { color: C.coral, marginTop: 8 }]}>Integrations</Text>
-              <Text style={s.sub}>Apple Health, Garmin, WHOOP, Google Health and phone tracking live in the card below with honest connection states.</Text>
+              <Text style={s.sub}>Apple Health on iPhone, Health Connect on Android and phone tracking live in the card below with honest connection states.</Text>
             </>
           )}
         </Card>
@@ -371,7 +372,7 @@ export default function SettingsScreen() {
             <>
               <Text style={s.sub}>Stuck on a number or a sync. Check Sources below for how targets are calculated, then check Integrations for health connection state.</Text>
               <Text style={s.sub}>For account or photo help, sign in with your Oakawol email and mention the date and screen where the problem happened.</Text>
-              <Button title="Share a support summary" secondary onPress={() => void Share.share({ message: `Oakawol Calorie Tracker support. Account ${n.user?.email ?? 'guest'}. Meals ${n.logs.length}. Workouts ${n.workouts.length}. Theme ${mode}.` })} />
+              <Button title="Share a support summary" secondary onPress={() => void Share.share({ message: `Oakawol Calorie Tracker support. Account ${n.user?.email ?? 'guest'}. Meals ${n.logs.length}. Theme ${mode}.` })} />
             </>
           )}
         </Card>
@@ -383,7 +384,7 @@ export default function SettingsScreen() {
           {openSection === 'Refer a Friend' && (
             <>
               <Text style={s.sub}>Invite a friend to grow their own cozy garden of habits with you.</Text>
-              <Button title="Share Oakawol with a friend" onPress={() => void Share.share({ message: 'Try Oakawol Calorie Tracker with me. Cozy pixel garden, honest nutrition targets, workouts, weekly reports and milestones we can cheer on together.' })} />
+              <Button title="Share Oakawol with a friend" onPress={() => void Share.share({ message: 'Try Oakawol Calorie Tracker with me. Cozy pixel garden, honest nutrition targets, weekly reports and milestones we can cheer on together.' })} />
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Share2 color={C.muted} size={16} />
                 <Text style={s.sub}>Sharing opens your device share sheet. Nothing is sent without your tap.</Text>
@@ -416,6 +417,18 @@ export default function SettingsScreen() {
               <Text style={s.sub}>Fat goal = weight x 0.7 g per kg with a minimum of 30 g a day. Above BMI 27.5 the same 0.7 factor uses lean body mass.</Text>
               <Text style={{ color: C.text, fontWeight: '800' }}>Fiber</Text>
               <Text style={s.sub}>Men: 30 g a day under age 50 and 25 g a day at 50 plus. Women: 25 g a day under age 50 and 21 g a day at 50 plus.</Text>
+              <Text style={{ color: C.text, fontWeight: '800' }}>AI Chat</Text>
+              <Text style={s.sub}>AI Chat tries Cohere Command A+ first when its trial key is installed on the Oakawol server. The Cohere trial is noncommercial only. Cloudflare Workers AI Gemma 4 26B is the fallback. Only a compact diary summary is sent. Raw diary rows and photos are not sent.</Text>
+              <Text style={{ color: C.text, fontWeight: '800' }}>Food photo scanning</Text>
+              <Text style={s.sub}>When you use the server scanner for a food photo, a packet label photo or a voice recording, it is sent to Google Gemini. Numbers are always shown for you to check and edit before saving.</Text>
+              <Text style={{ color: C.text, fontWeight: '800' }}>Avatar sprites</Text>
+              <Text style={s.sub}>Chibi avatar sprites are adapted from CraftPix freebie sprite packs under the CraftPix freebie licence. Weapons were removed and desk scenes were added by Oakawol. Source: craftpix.net.</Text>
+              <Text style={{ color: C.text, fontWeight: '800' }}>Food database sources</Text>
+              <Text style={s.sub}>Barcode and packaged product data: Open Food Facts contributors. Database licence: Open Database License. Product page: world.openfoodfacts.org. Crowd sourced label data can be wrong or incomplete, so the app shows warnings and lets you correct it.</Text>
+              <Text style={s.sub}>Generic food nutrition: U.S. Department of Agriculture, Agricultural Research Service, FoodData Central. Data are public domain under CC0 1.0. Source: fdc.nal.usda.gov.</Text>
+              <Text style={s.sub}>Indian dishes, street food, restaurant servings and world fruits: Oakawol curated serving estimates. Home recipe oil, ghee, sugar and portion size can change the real number.</Text>
+              <Text style={s.sub}>Indian Food Composition Tables 2017 by ICMR National Institute of Nutrition is a reference for Indian ingredients. Its table values are not copied into this app because electronic product use needs prior written permission.</Text>
+              <Text style={s.sub}>Your corrected barcode products stay saved on this phone and appear again on the next scan.</Text>
               <View style={{ backgroundColor: C.cardInner, borderRadius: 12, padding: 12 }}>
                 <Text style={[s.sub, { color: C.text }]}>Important note: these are estimates and individual needs vary. Talk to a qualified healthcare professional before making big changes to food, training or medication.</Text>
               </View>
@@ -440,7 +453,7 @@ export default function SettingsScreen() {
               <Text style={{ color: C.text, fontWeight: '800' }}>License</Text>
               <Text style={s.sub}>Personal use build shared with friends. App code and artwork stay with their owners unless a file says otherwise.</Text>
               <Text style={{ color: C.text, fontWeight: '800' }}>Privacy</Text>
-              <Text style={s.sub}>Guest data stays on this device. Signed in meal photos are private to your account on the Oakawol server. Your Gemini key stays in secure device storage and is never built into the app.</Text>
+              <Text style={s.sub}>Guest data stays on this device. Signed in meal photos are private to your account on the Oakawol server. Your Gemini key stays in secure device storage and is never built into the app. Health data from Apple Health or Health Connect is used only to show your steps, active calories, weight and sleep and to save meals and weight you log. It is not sold.</Text>
             </>
           )}
         </Card>

@@ -5,7 +5,12 @@ export interface Macros { calories: number; protein: number; carbs: number; fat:
 export interface Goals extends Macros { fiber?: number; waterMl?: number }
 export interface Food {
   id: string; name: string; brand?: string; serving: string; macros: Macros;
-  image?: string; photoId?: string; source: FoodSource; foodId?: string; waterMl?: number; favorite?: boolean;
+  image?: string; photoId?: string; generatedSpriteKey?: string; source: FoodSource; foodId?: string; waterMl?: number; favorite?: boolean;
+  category?: string; barcode?: string; quantity?: string; servingGrams?: number;
+  nutritionPer100g?: Macros & { fiber?: number; sugar?: number; sodiumMg?: number; saturatedFat?: number };
+  fiber?: number; sugar?: number; sodiumMg?: number; saturatedFat?: number;
+  sourceName?: string; sourceUrl?: string; completeness?: number; missingNutrients?: string[];
+  nutritionWarnings?: string[]; transcript?: string;
 }
 export interface FoodLog extends Food { date: string; meal: MealType; createdAt: string }
 export interface FoodHistoryEntry extends Food { lastLoggedAt: string; logCount: number }
@@ -55,6 +60,8 @@ export interface Profile {
 export interface ScannerEstimate {
   food_name: string; serving_description: string; estimated_calories: number;
   protein_g: number; carbs_g: number; fat_g: number; confidence: 'high' | 'medium' | 'low';
+  brand?: string; quantity?: string; serving_grams?: number;
+  fiber_g?: number; sugar_g?: number; sodium_mg?: number; saturated_fat_g?: number; transcript?: string;
 }
 export interface WeeklyDay { date: string; macros: Macros; logged: boolean; adherence: number }
 export interface WeeklySummary {
@@ -62,14 +69,6 @@ export interface WeeklySummary {
   proteinAdherence: number; carbsAdherence: number; fatAdherence: number;
 }
 
-export interface ExerciseSet { reps: number; weightKg?: number; done?: boolean }
-export interface WorkoutExercise { exerciseId: string; name: string; muscle: string; sets: ExerciseSet[] }
-export interface WorkoutLog {
-  id: string; date: string; kind: 'strength' | 'cardio'; title: string; minutes: number; calories: number;
-  exercises?: WorkoutExercise[]; source?: 'manual' | 'appleHealth'; createdAt: string;
-}
-export interface SavedSession { id: string; name: string; muscles: string; exercises: WorkoutExercise[]; lastTrainedAt?: string }
-export interface WorkoutPlan { id: string; name: string; gymAccess: boolean; daysPerWeek: number; goal: string; sessions: { weekday: number; name: string; muscles: string; exercises: WorkoutExercise[] }[]; createdAt: string }
 export interface SleepLog { id: string; date: string; hours: number; start?: string; end?: string }
 export interface Routine { id: string; name: string; time?: string; doneDates: string[] }
 export interface Milestone { id: string; date: string; title: string; value: string; detail: string; likes: number; liked?: boolean; comments: string[] }

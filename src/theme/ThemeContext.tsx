@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { View } from 'react-native';
 
 export type ThemeId = 'stardew_dark' | 'pure_dark' | 'light' | 'matcha_forest';
 
@@ -139,21 +141,45 @@ const ThemeContext = createContext<ThemeContextValue>({
   toggleMode: async () => {},
 });
 
+const SYNC_THEME_KEY = 'oakawol.theme_id';
+
+function readSyncTheme(): ThemeId | null {
+  try {
+    const saved = SecureStore.getItem(SYNC_THEME_KEY);
+    return saved && THEME_OPTIONS.some((t) => t.id === saved) ? (saved as ThemeId) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSyncTheme(next: ThemeId) {
+  try {
+    SecureStore.setItem(SYNC_THEME_KEY, next);
+  } catch {
+    // AsyncStorage below remains the fallback record.
+  }
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [mode, setModeState] = useState<ThemeId>('stardew_dark');
+  // Synchronous mirror so the saved theme paints from the first JS frame.
+  const [syncTheme] = useState<ThemeId | null>(() => readSyncTheme());
+  const [mode, setModeState] = useState<ThemeId>(syncTheme ?? 'stardew_dark');
+  const [themeReady, setThemeReady] = useState(syncTheme !== null);
 
   useEffect(() => {
     void AsyncStorage.getItem(STORAGE_KEY).then((saved) => {
       if (saved && THEME_OPTIONS.some((t) => t.id === saved)) {
         setModeState(saved as ThemeId);
+        writeSyncTheme(saved as ThemeId);
       }
-    });
+    }).catch(() => undefined).finally(() => setThemeReady(true));
   }, []);
 
   const setMode = async (next: ThemeId) => {
     const option = THEME_OPTIONS.find((t) => t.id === next) ?? THEME_OPTIONS[0]!;
     setCurrentPalette(option.colors);
     setModeState(next);
+    writeSyncTheme(next);
     await AsyncStorage.setItem(STORAGE_KEY, next);
   };
 
@@ -164,6 +190,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const current = THEME_OPTIONS.find((t) => t.id === mode) ?? THEME_OPTIONS[0]!;
   setCurrentPalette(current.colors);
 
+  // Hold the native splash colour until the saved theme is known. Without
+  // this gate the default dark logo flashed first and the saved theme logo
+  // replaced it a moment later, which looked uneven on app open.
+  if (!themeReady) return <View style={{ flex: 1, backgroundColor: '#1B1220' }} />;
   return (
     <ThemeContext.Provider
       value={{ mode, isDark: current.isDark, colors: current.colors, setMode, toggleMode }}

@@ -1,13 +1,13 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
+import { Pressable, ScrollView, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
 import { Check } from 'lucide-react-native';
 import { hapticGoalCelebration } from '../src/utils/haptics';
 import { useNutrition } from '../src/store';
 import PixelAvatar, {
   avatarSpritesForSex,
   isPixelSpriteId,
-  pickDefaultSprite,
+  normalizeAvatarSpriteId,
   type AvatarSex,
   type PixelSpriteId,
 } from './PixelAvatar';
@@ -16,32 +16,33 @@ import { C, Card, s } from './ui';
 const STORAGE_KEY = 'reshape.pixel_sprite';
 const listeners = new Set<(id: PixelSpriteId) => void>();
 
-export function useUserPixelSprite(seed: string, preferredId?: string) {
+export function useUserPixelSprite(_seed: string, preferredId?: string) {
   const [spriteId, setSpriteId] = useState<PixelSpriteId>(() =>
-    isPixelSpriteId(preferredId) ? preferredId : pickDefaultSprite(seed),
+    normalizeAvatarSpriteId(preferredId) ?? (isPixelSpriteId(preferredId) ? preferredId : 'male-01'),
   );
 
   useEffect(() => {
     const listener = (id: PixelSpriteId) => setSpriteId(id);
     listeners.add(listener);
-    if (isPixelSpriteId(preferredId)) {
-      setSpriteId(preferredId);
-      listeners.forEach(item => item(preferredId));
-      void AsyncStorage.setItem(STORAGE_KEY, preferredId).catch(() => undefined);
+    const normalizedPreferred = normalizeAvatarSpriteId(preferredId) ?? (isPixelSpriteId(preferredId) ? preferredId : undefined);
+    if (normalizedPreferred) {
+      setSpriteId(normalizedPreferred);
+      listeners.forEach(item => item(normalizedPreferred));
+      void AsyncStorage.setItem(STORAGE_KEY, normalizedPreferred).catch(() => undefined);
     } else {
       void AsyncStorage.getItem(STORAGE_KEY).then(saved => {
-        if (isPixelSpriteId(saved ?? undefined)) {
-          setSpriteId(saved as PixelSpriteId);
-        } else {
-          const chosen = pickDefaultSprite(seed);
-          setSpriteId(chosen);
-          listeners.forEach(item => item(chosen));
-          void AsyncStorage.setItem(STORAGE_KEY, chosen).catch(() => undefined);
+        // Older builds auto saved a random creature here. Only an avatar
+        // sprite counts as a user choice unless the profile itself chose a
+        // legacy sprite through preferredId above.
+        const normalizedSaved = normalizeAvatarSpriteId(saved ?? undefined);
+        if (normalizedSaved) {
+          setSpriteId(normalizedSaved);
+          listeners.forEach(item => item(normalizedSaved));
         }
       }).catch(() => undefined);
     }
     return () => { listeners.delete(listener); };
-  }, [preferredId, seed]);
+  }, [preferredId]);
 
   const chooseSprite = async (id: PixelSpriteId) => {
     setSpriteId(id);
@@ -61,25 +62,36 @@ export function AvatarCarousel({ sex, value, onChange }: {
   onChange: (id: PixelSpriteId) => void;
 }) {
   const sprites = avatarSpritesForSex(sex);
-  const { width } = useWindowDimensions();
   const scrollRef = useRef<ScrollView>(null);
   const selectedIndex = Math.max(0, sprites.findIndex(sprite => sprite.id === value));
-  const sidePadding = Math.max(24, Math.min(width, 570) / 2 - ITEM_WIDTH / 2 - 44);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const sidePadding = Math.max(0, (containerWidth - ITEM_WIDTH) / 2);
   const lastIndex = useRef(selectedIndex);
+  const programmaticUntil = useRef(0);
+  const centeredKey = useRef('');
+
+  const scrollToIndex = (index: number, animated: boolean) => {
+    programmaticUntil.current = Date.now() + (animated ? 650 : 120);
+    scrollRef.current?.scrollTo({ x: index * ITEM_WIDTH, animated });
+  };
 
   useEffect(() => {
+    if (!containerWidth) return;
+    const key = `${sex}:${containerWidth}`;
+    const firstCenter = centeredKey.current !== key;
+    centeredKey.current = key;
     lastIndex.current = selectedIndex;
-    const timer = setTimeout(() => {
-      scrollRef.current?.scrollTo({ x: selectedIndex * ITEM_WIDTH, animated: true });
-    }, 60);
-    return () => clearTimeout(timer);
-  }, [selectedIndex, sex]);
+    if (firstCenter) {
+      const timer = setTimeout(() => scrollToIndex(selectedIndex, false), 0);
+      return () => clearTimeout(timer);
+    }
+  }, [containerWidth, selectedIndex, sex]);
 
   const chooseIndex = (index: number, scroll = true) => {
     const clamped = Math.max(0, Math.min(sprites.length - 1, index));
     const sprite = sprites[clamped];
     if (!sprite) return;
-    if (scroll) scrollRef.current?.scrollTo({ x: clamped * ITEM_WIDTH, animated: true });
+    if (scroll) scrollToIndex(clamped, true);
     if (clamped !== lastIndex.current || sprite.id !== value) {
       lastIndex.current = clamped;
       void hapticGoalCelebration();
@@ -88,11 +100,12 @@ export function AvatarCarousel({ sex, value, onChange }: {
   };
 
   const settle = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (Date.now() < programmaticUntil.current) return;
     chooseIndex(Math.round(event.nativeEvent.contentOffset.x / ITEM_WIDTH), false);
   };
 
   return (
-    <View style={{ gap: 8 }}>
+    <View style={{ gap: 8 }} onLayout={event => setContainerWidth(event.nativeEvent.layout.width)}>
       <ScrollView
         ref={scrollRef}
         horizontal
@@ -100,9 +113,9 @@ export function AvatarCarousel({ sex, value, onChange }: {
         showsHorizontalScrollIndicator={false}
         snapToInterval={ITEM_WIDTH}
         decelerationRate="fast"
+        contentOffset={{ x: selectedIndex * ITEM_WIDTH, y: 0 }}
         contentContainerStyle={{ paddingHorizontal: sidePadding, alignItems: 'center' }}
         onMomentumScrollEnd={settle}
-        onScrollEndDrag={settle}
         scrollEventThrottle={16}
       >
         {sprites.map((sprite, index) => {
@@ -111,16 +124,16 @@ export function AvatarCarousel({ sex, value, onChange }: {
             <Pressable
               key={sprite.id}
               accessibilityRole="radio"
-              accessibilityLabel={`Choose avatar ${sprite.label}`}
+              accessibilityLabel={`Choose sprite ${index + 1}`}
               accessibilityState={{ checked: active }}
               onPress={() => chooseIndex(index)}
-              style={{ width: ITEM_WIDTH, alignItems: 'center', justifyContent: 'center', gap: 5, paddingVertical: 6 }}
+              style={{ width: ITEM_WIDTH, height: 104, alignItems: 'center', justifyContent: 'center' }}
             >
               <View
                 style={{
-                  width: active ? 92 : 66,
-                  height: active ? 92 : 66,
-                  borderRadius: active ? 24 : 18,
+                  width: 92,
+                  height: 92,
+                  borderRadius: 24,
                   alignItems: 'center',
                   justifyContent: 'center',
                   backgroundColor: active ? '#FFF1CF' : C.cardInner,
@@ -131,22 +144,22 @@ export function AvatarCarousel({ sex, value, onChange }: {
                   shadowOpacity: active ? 0.45 : 0,
                   shadowRadius: 10,
                   elevation: active ? 6 : 0,
+                  transform: [{ scale: active ? 1 : 0.72 }],
                 }}
               >
-                <PixelAvatar spriteId={sprite.id} size={active ? 82 : 58} selected={active} bare interactive={false} />
+                <PixelAvatar spriteId={sprite.id} size={82} selected={active} bare interactive={false} />
                 {active && (
                   <View style={{ position: 'absolute', right: -5, top: -5, width: 28, height: 28, borderRadius: 14, backgroundColor: '#8A5A2B', borderWidth: 2, borderColor: '#FFF1CF', alignItems: 'center', justifyContent: 'center', transform: [{ rotate: '-8deg' }] }}>
                     <Check color="#FFF8EC" size={16} strokeWidth={3.4} />
                   </View>
                 )}
               </View>
-              <Text style={{ color: active ? C.text : C.muted, fontSize: active ? 13 : 11, fontWeight: '800' }}>{sprite.label}</Text>
             </Pressable>
           );
         })}
       </ScrollView>
       <Text style={{ color: C.muted, fontSize: 11, textAlign: 'center', fontWeight: '700' }}>
-        Swipe to choose your sprite. Every sprite is free.
+        Tap or swipe to choose your sprite. Every sprite is free.
       </Text>
     </View>
   );

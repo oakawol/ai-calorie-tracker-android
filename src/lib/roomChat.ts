@@ -1,0 +1,485 @@
+import { CALORIE_API_URL, oracleSessionToken } from './oracleAuth';
+import type { FaceLensSpec, FaceLensTrack } from '../../shared/faceLenses';
+
+export type { FaceLensSpec, FaceLensTrack };
+import { roomImageExtension } from '../../shared/roomImage';
+
+export { ROOM_IMAGE_MAX_BYTES } from '../../shared/roomImage';
+
+export interface RoomMember {
+  userId: string;
+  displayName: string;
+  avatarId?: string;
+  joinedAt: number;
+  online: boolean;
+}
+
+export interface RoomReaction { userId: string; emoji: string }
+
+export type RoomWallpaperPresetId = 'farm-night' | 'parchment' | 'matcha' | 'midnight' | 'sunset';
+
+export interface RoomWallpaper {
+  kind: 'preset' | 'photo';
+  id?: RoomWallpaperPresetId;
+  updatedBy?: string;
+  updatedAt?: number;
+}
+
+export interface RoomIcon {
+  kind: 'photo' | 'preset' | 'emoji';
+  value?: string;
+  updatedBy?: string;
+  updatedAt?: number;
+}
+
+export type RoomMediaFilter =
+  | 'original' | 'golden-hour' | 'farm-morning' | 'matcha' | 'rose' | 'peach'
+  | 'vintage' | 'film' | 'mono' | 'noir' | 'sepia' | 'cool-blue' | 'ocean'
+  | 'sunset' | 'lavender' | 'mint' | 'honey' | 'cocoa' | 'berry' | 'neon-night'
+  | 'dreamy' | 'soft-glow' | 'vivid' | 'faded' | 'autumn' | 'winter' | 'candy'
+  | 'retro-game';
+
+export interface RoomMessage {
+  id: string;
+  roomId: string;
+  userId: string;
+  senderName: string;
+  senderAvatar?: string;
+  kind: 'text' | 'image' | 'voice' | 'video' | 'deleted' | 'system';
+  text: string;
+  replyTo: { id: string; senderName: string; kind: string; text: string; deleted: boolean } | null;
+  mimeType?: string;
+  bytes: number;
+  durationMs: number;
+  createdAt: number;
+  editedAt?: number;
+  deleted: boolean;
+  reactions: RoomReaction[];
+  delivered: boolean;
+  read: boolean;
+  mediaStatus?: 'ready' | 'processing' | 'failed';
+}
+
+export interface ChatRoom {
+  id: string;
+  name: string;
+  inviteCode: string;
+  ownerId: string;
+  createdAt: number;
+  memberCount: number;
+  members: RoomMember[];
+  unread: number;
+  lastMessage: RoomMessage | null;
+  wallpaper: RoomWallpaper | null;
+  icon: RoomIcon | null;
+  pinned: boolean;
+  pinnedMessageIds: string[];
+}
+
+export type RoomSocketEvent =
+  | { type: 'ready'; userId: string }
+  | { type: 'message'; roomId: string; message: RoomMessage }
+  | { type: 'message_update'; roomId: string; message: RoomMessage }
+  | { type: 'typing'; roomId: string; userId: string; displayName: string; typing: boolean }
+  | { type: 'presence'; roomId: string; members: RoomMember[] }
+  | { type: 'read'; roomId: string; userId: string; at: number }
+  | { type: 'wallpaper'; roomId: string; wallpaper: RoomWallpaper | null }
+  | { type: 'room_icon'; roomId: string; icon: RoomIcon | null }
+  | { type: 'pins'; roomId: string; pinnedMessageIds: string[] }
+  | { type: 'pong' }
+  | { type: 'auth_error' };
+
+async function call(path: string, init: RequestInit = {}): Promise<Record<string, unknown>> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in with your Oakawol email account to use chat rooms.');
+  let response: Response;
+  try {
+    response = await fetch(`${CALORIE_API_URL}${path}`, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    throw new Error('Oakawol server tak message nahi pahuncha. Internet check karo.');
+  }
+  let body: Record<string, unknown> = {};
+  try { body = await response.json() as Record<string, unknown>; } catch { /* empty */ }
+  if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : 'Request failed. Please try again.');
+  return body;
+}
+
+const post = (path: string, body: unknown) => call(path, { method: 'POST', body: JSON.stringify(body) });
+
+export async function listRooms(): Promise<{ rooms: ChatRoom[]; me: string }> {
+  const body = await call('/rooms');
+  return { rooms: (body.rooms as ChatRoom[]) ?? [], me: (body.me as { userId?: string })?.userId ?? '' };
+}
+
+export async function createRoom(name: string, displayName: string, avatarId?: string): Promise<ChatRoom> {
+  const body = await post('/rooms', { name, displayName, avatarId });
+  return body.room as ChatRoom;
+}
+
+export async function joinRoom(code: string, displayName: string, avatarId?: string): Promise<ChatRoom> {
+  const body = await post('/rooms/join', { code, displayName, avatarId });
+  return body.room as ChatRoom;
+}
+
+export async function leaveRoom(roomId: string): Promise<void> {
+  await post(`/rooms/${roomId}/leave`, {});
+}
+
+export async function updateRoomProfile(displayName: string, avatarId?: string): Promise<void> {
+  await call('/rooms/profile', { method: 'PUT', body: JSON.stringify({ displayName, avatarId }) });
+}
+
+export async function roomMessages(roomId: string, before?: number): Promise<{ messages: RoomMessage[]; hasMore: boolean; pinnedMessageIds: string[] }> {
+  const query = before ? `?before=${before}&limit=50` : '?limit=50';
+  const body = await call(`/rooms/${roomId}/messages${query}`);
+  return {
+    messages: (body.messages as RoomMessage[]) ?? [],
+    hasMore: body.hasMore === true,
+    pinnedMessageIds: (body.pinnedMessageIds as string[]) ?? [],
+  };
+}
+
+export async function sendRoomMessage(
+  roomId: string,
+  payload: { kind: 'text' | 'image' | 'voice'; text?: string; replyTo?: string; mimeType?: string; dataBase64?: string; durationMs?: number; filter?: RoomMediaFilter; filterIntensity?: number; lensSpec?: FaceLensSpec; lensOverlayBase64?: string },
+): Promise<RoomMessage> {
+  const body = await post(`/rooms/${roomId}/messages`, payload);
+  return body.message as RoomMessage;
+}
+
+export async function markRoomRead(roomId: string): Promise<void> {
+  await post(`/rooms/${roomId}/read`, {});
+}
+
+export async function reactToMessage(roomId: string, messageId: string, emoji: string): Promise<RoomMessage> {
+  const body = await post(`/rooms/${roomId}/messages/${messageId}/react`, { emoji });
+  return body.message as RoomMessage;
+}
+
+export async function editRoomMessage(roomId: string, messageId: string, text: string): Promise<RoomMessage> {
+  const body = await call(`/rooms/${roomId}/messages/${messageId}`, { method: 'PUT', body: JSON.stringify({ text }) });
+  return body.message as RoomMessage;
+}
+
+export async function deleteRoomMessage(roomId: string, messageId: string): Promise<RoomMessage> {
+  const body = await call(`/rooms/${roomId}/messages/${messageId}`, { method: 'DELETE' });
+  return body.message as RoomMessage;
+}
+
+export interface RoomWallpaperResult { wallpaper: RoomWallpaper; message: RoomMessage; room: ChatRoom }
+
+export async function setRoomWallpaperPreset(roomId: string, id: RoomWallpaperPresetId): Promise<RoomWallpaperResult> {
+  const body = await call(`/rooms/${roomId}/wallpaper`, { method: 'PUT', body: JSON.stringify({ kind: 'preset', id }) });
+  return { wallpaper: body.wallpaper as RoomWallpaper, message: body.message as RoomMessage, room: body.room as ChatRoom };
+}
+
+export async function setRoomWallpaperPhoto(roomId: string, mimeType: string, dataBase64: string): Promise<RoomWallpaperResult> {
+  const body = await call(`/rooms/${roomId}/wallpaper`, { method: 'PUT', body: JSON.stringify({ kind: 'photo', mimeType, dataBase64 }) });
+  return { wallpaper: body.wallpaper as RoomWallpaper, message: body.message as RoomMessage, room: body.room as ChatRoom };
+}
+
+export interface RoomIconResult { icon: RoomIcon; message: RoomMessage; room: ChatRoom }
+
+export async function setRoomIconEmoji(roomId: string, value: string): Promise<RoomIconResult> {
+  const body = await call(`/rooms/${roomId}/icon`, { method: 'PUT', body: JSON.stringify({ kind: 'emoji', value }) });
+  return { icon: body.icon as RoomIcon, message: body.message as RoomMessage, room: body.room as ChatRoom };
+}
+
+export async function setRoomIconPreset(roomId: string, value: string): Promise<RoomIconResult> {
+  const body = await call(`/rooms/${roomId}/icon`, { method: 'PUT', body: JSON.stringify({ kind: 'preset', value }) });
+  return { icon: body.icon as RoomIcon, message: body.message as RoomMessage, room: body.room as ChatRoom };
+}
+
+export async function setRoomIconPhoto(roomId: string, mimeType: string, dataBase64: string): Promise<RoomIconResult> {
+  const body = await call(`/rooms/${roomId}/icon`, { method: 'PUT', body: JSON.stringify({ kind: 'photo', mimeType, dataBase64 }) });
+  return { icon: body.icon as RoomIcon, message: body.message as RoomMessage, room: body.room as ChatRoom };
+}
+
+export async function pinRoomMessage(
+  roomId: string,
+  messageId: string,
+  pinned: boolean,
+): Promise<{ pinned: boolean; pinnedMessageIds: string[]; message: RoomMessage }> {
+  const body = await post(`/rooms/${roomId}/messages/${messageId}/pin`, { pinned });
+  return {
+    pinned: body.pinned === true,
+    pinnedMessageIds: (body.pinnedMessageIds as string[]) ?? [],
+    message: body.message as RoomMessage,
+  };
+}
+
+export async function pinChatRoom(roomId: string, pinned: boolean): Promise<{ pinned: boolean; room: ChatRoom }> {
+  const body = await post(`/rooms/${roomId}/pin-room`, { pinned });
+  return { pinned: body.pinned === true, room: body.room as ChatRoom };
+}
+
+const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i]!, b = bytes[i + 1], c = bytes[i + 2];
+    out += BASE64_CHARS[a >> 2];
+    out += BASE64_CHARS[((a & 3) << 4) | ((b ?? 0) >> 4)];
+    out += b === undefined ? '=' : BASE64_CHARS[((b & 15) << 2) | ((c ?? 0) >> 6)];
+    out += c === undefined ? '=' : BASE64_CHARS[c & 63];
+  }
+  return out;
+}
+
+export async function roomMediaBytes(roomId: string, messageId: string): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  const response = await fetch(`${CALORIE_API_URL}/rooms/${roomId}/messages/${messageId}/media`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) throw new Error('Ye media ab available nahi hai.');
+  const mimeType = response.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+  return { bytes: new Uint8Array(await response.arrayBuffer()), mimeType };
+}
+
+export async function roomImageDataUri(roomId: string, messageId: string): Promise<string> {
+  const { bytes, mimeType } = await roomMediaBytes(roomId, messageId);
+  return `data:${mimeType};base64,${bytesToBase64(bytes)}`;
+}
+
+// The bubble reads this small server thumbnail only.
+// The original file stays untouched on the server.
+export async function roomImageThumbDataUri(roomId: string, messageId: string): Promise<string> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  const response = await fetch(`${CALORIE_API_URL}/rooms/${roomId}/messages/${messageId}/thumb`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) throw new Error('Thumbnail nahi mila.');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return `data:image/jpeg;base64,${bytesToBase64(bytes)}`;
+}
+
+// Full view and gallery save read the original bytes as a file.
+// No base64 copy and no recompression happens here.
+export async function roomImageFileUri(roomId: string, message: RoomMessage): Promise<string> {
+  const { File, Paths } = await import('expo-file-system');
+  const file = new File(Paths.cache, `room-image-${message.id}.${roomImageExtension(message.mimeType)}`);
+  if (file.exists && message.bytes > 0 && file.size === message.bytes) return file.uri;
+  const { bytes } = await roomMediaBytes(roomId, message.id);
+  if (file.exists) file.delete();
+  file.create();
+  file.write(bytes);
+  return file.uri;
+}
+
+export async function roomImageBase64(roomId: string, messageId: string): Promise<string> {
+  const { bytes } = await roomMediaBytes(roomId, messageId);
+  return bytesToBase64(bytes);
+}
+
+async function roomPhotoDataUri(path: string, errorText: string): Promise<string> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  const response = await fetch(`${CALORIE_API_URL}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) throw new Error(errorText);
+  const mimeType = response.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return `data:${mimeType};base64,${bytesToBase64(bytes)}`;
+}
+
+export async function roomWallpaperDataUri(roomId: string): Promise<string> {
+  return roomPhotoDataUri(`/rooms/${roomId}/wallpaper/media`, 'Background photo nahi mili.');
+}
+
+export async function roomIconDataUri(roomId: string): Promise<string> {
+  return roomPhotoDataUri(`/rooms/${roomId}/icon/media`, 'Group icon photo nahi mili.');
+}
+
+export async function roomVoiceFileUri(roomId: string, message: RoomMessage): Promise<string> {
+  const { File, Paths } = await import('expo-file-system');
+  const ext = message.mimeType?.includes('mpeg') || message.mimeType?.includes('mp3') ? 'mp3'
+    : message.mimeType?.includes('ogg') ? 'ogg'
+    : message.mimeType?.includes('webm') ? 'webm'
+    : message.mimeType?.includes('wav') ? 'wav' : 'm4a';
+  const file = new File(Paths.cache, `room-voice-${message.id}.${ext}`);
+  if (!file.exists) {
+    const { bytes } = await roomMediaBytes(roomId, message.id);
+    file.create();
+    file.write(bytes);
+  }
+  return file.uri;
+}
+
+export interface RoomSocket {
+  sendTyping(roomId: string, typing: boolean): void;
+  close(): void;
+}
+
+export function connectRoomSocket(onEvent: (event: RoomSocketEvent) => void, onState: (live: boolean) => void): RoomSocket {
+  let closed = false;
+  let socket: WebSocket | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+  let attempts = 0;
+
+  const connect = async () => {
+    if (closed) return;
+    const token = await oracleSessionToken();
+    if (!token || closed) { onState(false); return; }
+    const url = `${CALORIE_API_URL.replace(/^http/, 'ws')}/rooms/socket`;
+    socket = new WebSocket(url);
+    socket.onopen = () => { socket?.send(JSON.stringify({ type: 'auth', token })); };
+    socket.onmessage = event => {
+      try {
+        const parsed = JSON.parse(String(event.data)) as RoomSocketEvent;
+        if (parsed.type === 'ready') { attempts = 0; onState(true); }
+        onEvent(parsed);
+      } catch { /* ignore */ }
+    };
+    socket.onerror = () => { try { socket?.close(); } catch { /* already closed */ } };
+    socket.onclose = () => {
+      onState(false);
+      if (closed) return;
+      attempts += 1;
+      retry = setTimeout(() => void connect(), Math.min(15000, 1000 * 2 ** Math.min(attempts, 4)));
+    };
+  };
+  void connect();
+
+  return {
+    sendTyping(roomId, typing) {
+      try { socket?.send(JSON.stringify({ type: 'typing', roomId, typing })); } catch { /* offline */ }
+    },
+    close() {
+      closed = true;
+      if (retry) clearTimeout(retry);
+      try { socket?.close(); } catch { /* already closed */ }
+    },
+  };
+}
+
+
+export async function roomVideoThumbDataUri(roomId: string, messageId: string): Promise<string> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  const response = await fetch(`${CALORIE_API_URL}/rooms/${roomId}/messages/${messageId}/thumb`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) throw new Error('Thumbnail nahi mila.');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return `data:image/jpeg;base64,${bytesToBase64(bytes)}`;
+}
+
+export async function roomVideoSource(roomId: string, messageId: string): Promise<{ uri: string; headers: Record<string, string> }> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  return {
+    uri: `${CALORIE_API_URL}/rooms/${roomId}/messages/${messageId}/media`,
+    headers: { Authorization: `Bearer ${token}` },
+  };
+}
+
+// Raw binary upload keeps every original photo byte intact.
+// Progress comes from the same request that carries the file.
+export async function uploadRoomImage(
+  roomId: string,
+  fileUri: string,
+  mimeType: string,
+  caption: string,
+  replyTo: string | undefined,
+  onProgress: (fraction: number) => void,
+  options?: { filter?: RoomMediaFilter; filterIntensity?: number; lensSpec?: FaceLensSpec; lensOverlayBase64?: string },
+): Promise<RoomMessage> {
+  if (options?.lensSpec && options.lensOverlayBase64) {
+    const { File } = await import('expo-file-system');
+    const bytes = new Uint8Array(await new File(fileUri).arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    onProgress(0.5);
+    const message = await sendRoomMessage(roomId, { kind: 'image', mimeType, dataBase64: btoa(binary), text: caption || undefined, replyTo, filter: options.filter, filterIntensity: options.filterIntensity, lensSpec: options.lensSpec, lensOverlayBase64: options.lensOverlayBase64 });
+    onProgress(1);
+    return message;
+  }
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  const { File } = await import('expo-file-system');
+  const bytes = await new File(fileUri).arrayBuffer();
+  const params = new URLSearchParams({ caption });
+  if (replyTo) params.set('replyTo', replyTo);
+  if (options?.filter) params.set('filter', options.filter);
+  if (options?.filterIntensity !== undefined) params.set('filterIntensity', String(options.filterIntensity));
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${CALORIE_API_URL}/rooms/${roomId}/messages/image?${params.toString()}`);
+    xhr.setRequestHeader('Content-Type', mimeType);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      try {
+        const body = JSON.parse(xhr.responseText) as { message?: RoomMessage; error?: string };
+        if (xhr.status >= 200 && xhr.status < 300 && body.message) resolve(body.message);
+        else reject(new Error(body.error || 'Photo upload nahi hui.'));
+      } catch { reject(new Error('Photo upload nahi hui.')); }
+    };
+    xhr.onerror = () => reject(new Error('Oakawol server tak photo nahi pahunchi. Internet check karo.'));
+    xhr.send(bytes);
+  });
+}
+
+/**
+ * Raw binary upload so big videos do not bloat through base64.
+ * Videos up to 20 MB stay as they are. Bigger videos up to 200 MB are
+ * compressed on Oracle to just under 20 MB with quality first settings.
+ */
+export async function uploadRoomVideo(
+  roomId: string,
+  fileUri: string,
+  mimeType: string,
+  caption: string,
+  durationMs: number,
+  replyTo: string | undefined,
+  onProgress: (fraction: number) => void,
+  options?: { filter?: RoomMediaFilter; filterIntensity?: number; lensTrack?: FaceLensTrack; lensOverlayBase64?: string },
+): Promise<RoomMessage> {
+  const token = await oracleSessionToken();
+  if (!token) throw new Error('Sign in again.');
+  const { File } = await import('expo-file-system');
+  const bytes = await new File(fileUri).arrayBuffer();
+  const params = new URLSearchParams({ caption, durationMs: String(Math.round(durationMs)) });
+  if (replyTo) params.set('replyTo', replyTo);
+  if (options?.filter) params.set('filter', options.filter);
+  if (options?.filterIntensity !== undefined) params.set('filterIntensity', String(options.filterIntensity));
+  // Lens track plus overlay PNG are far too big for headers or a query
+  // string, so they are stashed first and referenced by id on upload.
+  if (options?.lensTrack && options?.lensOverlayBase64) {
+    try {
+      const stash = await post(`/rooms/${roomId}/lens-stash`, {
+        track: options.lensTrack,
+        overlayBase64: options.lensOverlayBase64,
+      });
+      if (typeof stash.stashId === 'string') params.set('lensStash', stash.stashId);
+    } catch {
+      // Lens bake is best effort. The video itself must still send.
+    }
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${CALORIE_API_URL}/rooms/${roomId}/messages/video?${params.toString()}`);
+    xhr.setRequestHeader('Content-Type', mimeType);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      try {
+        const body = JSON.parse(xhr.responseText) as { message?: RoomMessage; error?: string };
+        if (xhr.status >= 200 && xhr.status < 300 && body.message) resolve(body.message);
+        else reject(new Error(body.error || 'Video upload nahi hua.'));
+      } catch { reject(new Error('Video upload nahi hua.')); }
+    };
+    xhr.onerror = () => reject(new Error('Oakawol server tak video nahi pahuncha. Internet check karo.'));
+    xhr.send(bytes);
+  });
+}

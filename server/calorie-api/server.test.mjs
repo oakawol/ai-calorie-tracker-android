@@ -6,13 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const UPDATE_ID = '11111111-2222-4333-8444-555555555555';
 const TOKEN = 'test-session-token';
+const TOKEN2 = 'test-session-token-two';
+const TOKEN3 = 'test-session-token-three';
 
-async function startServer(t, extraEnv = {}) {
+async function startServer(t, extraEnv = {}, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'calorie-api-test-'));
   const dbPath = path.join(dir, 'calorie.db');
   const updatesDir = path.join(dir, 'updates');
@@ -47,6 +50,12 @@ async function startServer(t, extraEnv = {}) {
   const tokenHash = crypto.createHash('sha256').update(TOKEN).digest('hex');
   db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
     .run(tokenHash, 'user-1', Date.now() + 86400000, Date.now());
+  for (const [id, email, token] of [['user-2', 'two@example.com', TOKEN2], ['user-3', 'three@example.com', TOKEN3]]) {
+    db.prepare('INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)').run(id, email, Date.now());
+    db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+      .run(crypto.createHash('sha256').update(token).digest('hex'), id, Date.now() + 86400000, Date.now());
+  }
+  if (options.seedDb) options.seedDb(db);
   db.close();
 
   const port = 20000 + Math.floor(Math.random() * 20000);
@@ -57,9 +66,14 @@ async function startServer(t, extraEnv = {}) {
       PORT: String(port),
       DB_PATH: dbPath,
       PHOTO_DIR: path.join(dir, 'photos'),
+      CHAT_MEDIA_DIR: path.join(dir, 'chat-media'),
+      FOOD_SPRITE_DIR: path.join(dir, 'food-sprites'),
       UPDATES_DIR: updatesDir,
       AUTH_SECRET: 'test-auth-secret-at-least-32-characters-long',
       GEMINI_API_KEY: '',
+      COHERE_API_KEY: '',
+      CLOUDFLARE_API_TOKEN: '',
+      CLOUDFLARE_ACCOUNT_ID: '',
       RESEND_API_KEY: '',
       SMTP_HOST: '',
       ...extraEnv,
@@ -71,7 +85,7 @@ async function startServer(t, extraEnv = {}) {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     try {
       const res = await fetch(`${base}/health`);
-      if (res.ok) return { base, manifest };
+      if (res.ok) return { base, manifest, dir, dbPath };
     } catch { /* not up yet */ }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
@@ -83,6 +97,9 @@ test('health reports scanner not configured and published update', async t => {
   const health = await (await fetch(`${base}/health`)).json();
   assert.equal(health.scannerConfigured, false);
   assert.equal(health.scannerModel, 'gemini-3.5-flash-lite');
+  assert.equal(health.scannerProvider, 'google-gemini');
+  assert.equal(health.foodSpriteConfigured, false);
+  assert.equal(health.foodSpriteModel, 'gemini-2.5-flash-image');
   assert.equal(health.updatesPublished.ios.id, UPDATE_ID);
   assert.equal(health.updatesPublished.android, null);
 });
@@ -101,6 +118,23 @@ test('scanner requires login, then reports missing GEMINI_API_KEY clearly', asyn
   assert.equal(signedIn.status, 503);
   const body = await signedIn.json();
   assert.equal(body.code, 'scanner_not_configured');
+  assert.match(body.error, /GEMINI_API_KEY is missing/);
+});
+
+test('food sprite requires login, then reports missing GEMINI_API_KEY clearly', async t => {
+  const { base } = await startServer(t);
+  const anonymous = await fetch(`${base}/food-sprite`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Dal Tadka' }),
+  });
+  assert.equal(anonymous.status, 401);
+  const signedIn = await fetch(`${base}/food-sprite`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ name: 'Dal Tadka' }),
+  });
+  assert.equal(signedIn.status, 503);
+  const body = await signedIn.json();
+  assert.equal(body.code, 'food_sprite_not_configured');
   assert.match(body.error, /GEMINI_API_KEY is missing/);
 });
 
@@ -192,4 +226,885 @@ test('weekly report PDF is a valid binary PDF and attachment declares its type',
   assert.equal(attachment.filename, 'oakawol-weekly-report.pdf');
   assert.equal(attachment.content_type, 'application/pdf');
   assert.ok(Buffer.from(attachment.content, 'base64').equals(pdf));
+});
+
+test('AI chat requires login and uses Cloudflare with session affinity and history', async t => {
+  const { createServer } = await import('node:http');
+  let seenAffinity = '';
+  let seenModelPath = '';
+  let seenSystem = '';
+  let upstreamCalls = 0;
+  let monsterCalls = 0;
+  const upstream = createServer((req, res) => {
+    seenAffinity = req.headers['x-session-affinity'] || '';
+    seenModelPath = req.url || '';
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      seenSystem = body.messages[0].content;
+      upstreamCalls += 1;
+      const last = body.messages.at(-1).content;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (last === 'Monster peelu kya') {
+        monsterCalls += 1;
+        if (monsterCalls === 1) {
+          res.end(JSON.stringify({ success: true, result: { choices: [{ message: { content: '', reasoning_content: 'thinking only' } }] } }));
+          return;
+        }
+        res.end(JSON.stringify({ success: true, result: { choices: [{ message: { content: [{ type: 'text', text: 'Tum kabhi kabhi pee sakte ho. Caffeine aur sugar zyada hota hai. Label par calories check karo aur raat ko avoid karo.' }] } }] } }));
+        return;
+      }
+      res.end(JSON.stringify({ success: true, result: { response: 'Protein 82 g bacha hai bhai.' } }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const upstreamPort = upstream.address().port;
+  const { base } = await startServer(t, {
+    CLOUDFLARE_API_TOKEN: 'test-cloudflare-token',
+    CLOUDFLARE_ACCOUNT_ID: 'test-account',
+    CLOUDFLARE_AI_BASE_URL: `http://127.0.0.1:${upstreamPort}`,
+  });
+
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.chatConfigured, true);
+  assert.equal(health.chatModel, '@cf/google/gemma-4-26b-a4b-it');
+
+  const anonymous = await fetch(`${base}/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'hi', context: 'ctx', sessionId: 's1' }),
+  });
+  assert.equal(anonymous.status, 401);
+
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const sent = await fetch(`${base}/chat`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message: 'Protein kitna bacha?', context: 'Today protein 28 g of 110 g.', sessionId: 'phone-session', clientMessageId: 'protein-send-1' }),
+  });
+  assert.equal(sent.status, 200);
+  const sentBody = await sent.json();
+  assert.equal(sentBody.reply, 'Protein 82 g bacha hai bhai.');
+  assert.equal(sentBody.provider, 'cloudflare');
+  assert.equal(sentBody.modeUsed, 'fast');
+  assert.equal(sentBody.smartAvailable, false);
+  assert.ok(sentBody.conversationId);
+  assert.equal(sentBody.conversation.id, sentBody.conversationId);
+  assert.equal(sentBody.conversation.title, 'Protein kitna bacha?');
+  assert.equal(sentBody.conversation.messageCount, 2);
+  assert.match(seenModelPath, /@cf\/google\/gemma-4-26b-a4b-it$/);
+  assert.ok(seenAffinity.length >= 16);
+  assert.ok(!seenAffinity.includes('user-1'));
+  assert.match(seenSystem, /Today protein 28 g/);
+
+  const callsBeforeDuplicate = upstreamCalls;
+  const duplicate = await fetch(`${base}/chat`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message: 'Protein kitna bacha?', context: 'Today protein 28 g of 110 g.', sessionId: 'phone-session', clientMessageId: 'protein-send-1' }),
+  });
+  assert.equal(duplicate.status, 200);
+  assert.equal((await duplicate.json()).duplicate, true);
+  assert.equal(upstreamCalls, callsBeforeDuplicate);
+
+  const monster = await fetch(`${base}/chat`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message: 'Monster peelu kya', context: 'Today calories 1200 of 1873. Protein 15 g of 110 g. Sleep 7 hours.', sessionId: 'phone-session', clientMessageId: 'monster-send-1', conversationId: sentBody.conversationId, mode: 'fast' }),
+  });
+  assert.equal(monster.status, 200);
+  const monsterBody = await monster.json();
+  assert.match(monsterBody.reply, /Caffeine/);
+  assert.equal(monsterCalls, 2);
+  assert.match(seenSystem, /use friendly tum consistently/);
+  assert.match(seenSystem, /Never claim that you added water or food/);
+  assert.match(seenSystem, /app itself handles supported actions locally/);
+
+  const history = await (await fetch(`${base}/chat/history`, { headers })).json();
+  assert.equal(history.conversationId, sentBody.conversationId);
+  assert.equal(history.conversations.length, 1);
+  assert.equal(history.conversations[0].messageCount, 4);
+  assert.equal(history.messages.length, 4);
+  assert.equal(history.messages.filter(message => message.content === 'Protein kitna bacha?').length, 1);
+  assert.equal(history.messages.filter(message => message.content === 'Monster peelu kya').length, 1);
+  assert.equal(history.messages[0].role, 'user');
+  assert.equal(history.messages[1].role, 'assistant');
+
+  const cleared = await fetch(`${base}/chat/history`, { method: 'DELETE', headers });
+  assert.equal(cleared.status, 200);
+  const afterClear = await (await fetch(`${base}/chat/history`, { headers })).json();
+  assert.equal(afterClear.messages.length, 0);
+  assert.deepEqual(afterClear.conversations, []);
+  assert.equal(afterClear.conversationId, null);
+});
+
+test('AI chat tries Cohere first and falls back to Cloudflare', async t => {
+  const { createServer } = await import('node:http');
+  let cohereCalls = 0;
+  let cloudflareCalls = 0;
+  const upstream = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const last = body.messages.at(-1).content;
+      res.writeHead(req.url === '/chat' && last === 'fallback please' ? 429 : 200, { 'Content-Type': 'application/json' });
+      if (req.url === '/chat') {
+        cohereCalls += 1;
+        assert.equal(body.model, 'command-a-plus-05-2026');
+        if (last === 'fallback please') { res.end(JSON.stringify({ message: 'busy' })); return; }
+        res.end(JSON.stringify({ message: { role: 'assistant', content: [
+          { type: 'thinking', thinking: 'hidden' },
+          { type: 'text', text: 'Tum Monster kabhi kabhi pee sakte ho. Caffeine aur sugar check karo.' },
+        ] } }));
+        return;
+      }
+      cloudflareCalls += 1;
+      res.end(JSON.stringify({ success: true, result: { response: 'Fallback jawab mil gaya.' } }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const upstreamPort = upstream.address().port;
+  const { base } = await startServer(t, {
+    CLOUDFLARE_API_TOKEN: 'test-token',
+    CLOUDFLARE_ACCOUNT_ID: 'test-account',
+    CLOUDFLARE_AI_BASE_URL: `http://127.0.0.1:${upstreamPort}`,
+    COHERE_API_KEY: 'test-cohere-key-1234567890',
+    COHERE_API_BASE: `http://127.0.0.1:${upstreamPort}`,
+  });
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.cohereConfigured, true);
+  assert.equal(health.chatModel, 'command-a-plus-05-2026');
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const monster = await fetch(`${base}/chat`, { method: 'POST', headers, body: JSON.stringify({ message: 'Monster peelu kya', context: 'Protein 15 g of 110 g.', sessionId: 's1', clientMessageId: 'cohere-monster-1' }) });
+  assert.equal(monster.status, 200);
+  const monsterBody = await monster.json();
+  assert.equal(monsterBody.provider, 'cohere');
+  assert.equal(monsterBody.modeUsed, 'smart');
+  assert.equal(monsterBody.smartAvailable, true);
+  assert.match(monsterBody.reply, /Caffeine/);
+  assert.doesNotMatch(monsterBody.reply, /hidden/);
+  const fallback = await fetch(`${base}/chat`, { method: 'POST', headers, body: JSON.stringify({ message: 'fallback please', context: 'ctx', sessionId: 's1', clientMessageId: 'cohere-fallback-1', conversationId: monsterBody.conversationId, mode: 'smart' }) });
+  assert.equal(fallback.status, 200);
+  const fallbackBody = await fallback.json();
+  assert.equal(fallbackBody.provider, 'cloudflare');
+  assert.equal(fallbackBody.modeUsed, 'fast');
+  assert.equal(fallbackBody.smartAvailable, true);
+  assert.equal(cohereCalls, 2);
+  assert.equal(cloudflareCalls, 1);
+  const fast = await fetch(`${base}/chat`, { method: 'POST', headers, body: JSON.stringify({ message: 'fast wala jawab do', context: 'ctx', sessionId: 's1', clientMessageId: 'cohere-fast-1', conversationId: monsterBody.conversationId, mode: 'fast' }) });
+  assert.equal(fast.status, 200);
+  const fastBody = await fast.json();
+  assert.equal(fastBody.provider, 'cloudflare');
+  assert.equal(fastBody.modeUsed, 'fast');
+  assert.equal(fastBody.smartAvailable, true);
+  assert.equal(cohereCalls, 2, 'fast mode must not call Cohere');
+  assert.equal(cloudflareCalls, 2);
+  const smart = await fetch(`${base}/chat`, { method: 'POST', headers, body: JSON.stringify({ message: 'smart wala jawab do', context: 'ctx', sessionId: 's1', clientMessageId: 'cohere-smart-1', conversationId: monsterBody.conversationId, mode: 'smart' }) });
+  assert.equal(smart.status, 200);
+  const smartBody = await smart.json();
+  assert.equal(smartBody.provider, 'cohere');
+  assert.equal(smartBody.modeUsed, 'smart');
+  assert.equal(cohereCalls, 3);
+});
+
+test('AI chat retries Cloudflare quota then falls back to Gemini without eating rate bucket', async t => {
+  let cloudflareCalls = 0;
+  let geminiCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    let body = ''; req.on('data', c => { body += c; }); req.on('end', () => {
+      if (String(req.url).includes('gemini-3.5-flash-lite')) {
+        geminiCalls += 1;
+        const prompt = JSON.parse(body).contents[0].parts[0].text;
+        const reply = prompt.includes('mera weight kitna hai') ? 'Tumhara weight context me 68 kg hai.' : 'Hello bhai. Aaj kya khaya?';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reply }) }] } }] }));
+        return;
+      }
+      cloudflareCalls += 1;
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'quota' }] }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const { base } = await startServer(t, {
+    CLOUDFLARE_API_TOKEN: 'test-cloudflare-token',
+    CLOUDFLARE_ACCOUNT_ID: 'test-account',
+    CLOUDFLARE_AI_BASE_URL: upstreamBase,
+    GEMINI_API_KEY: 'test-gemini-key',
+    GEMINI_API_BASE: upstreamBase,
+  });
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const hello = await fetch(`${base}/chat`, { method: 'POST', headers, body: JSON.stringify({ message: 'hello', context: 'Weight 68 kg.', sessionId: 's1', clientMessageId: 'quota-hello-1', mode: 'fast' }) });
+  assert.equal(hello.status, 200);
+  const helloBody = await hello.json();
+  assert.equal(helloBody.provider, 'gemini');
+  assert.match(helloBody.reply, /Hello/);
+  const weight = await fetch(`${base}/chat`, { method: 'POST', headers, body: JSON.stringify({ message: 'mera weight kitna hai', context: 'Weight 68 kg.', sessionId: 's1', clientMessageId: 'quota-weight-1', conversationId: helloBody.conversationId, mode: 'fast' }) });
+  assert.equal(weight.status, 200);
+  assert.match((await weight.json()).reply, /68 kg/);
+  assert.equal(cloudflareCalls, 4);
+  assert.equal(geminiCalls, 2);
+});
+
+test('food photo and label go straight to Gemini', async t => {
+  let geminiCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    let body = ''; req.on('data', c => { body += c; }); req.on('end', () => {
+      geminiCalls += 1;
+      assert.match(req.url, /gemini-3.5-flash-lite/);
+      const parsed = JSON.parse(body);
+      assert.ok(parsed.contents[0].parts.some(part => part.inlineData));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ food_name: 'Gemini Apple', serving_description: '1 apple', estimated_calories: 96, protein_g: 0.5, carbs_g: 25, fat_g: 0.3, confidence: 'medium' }) }] } }] }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const { base } = await startServer(t, {
+    GEMINI_API_KEY: 'test-key', GEMINI_API_BASE: upstreamBase,
+  });
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const imageBase64 = Buffer.alloc(300, 7).toString('base64');
+  const first = await (await fetch(`${base}/scanner/photo`, { method: 'POST', headers, body: JSON.stringify({ mimeType: 'image/png', imageBase64 }) })).json();
+  assert.equal(first.food_name, 'Gemini Apple');
+  const second = await (await fetch(`${base}/scanner/photo`, { method: 'POST', headers, body: JSON.stringify({ mimeType: 'image/png', imageBase64, kind: 'label' }) })).json();
+  assert.equal(second.food_name, 'Gemini Apple');
+  assert.equal(geminiCalls, 2);
+});
+
+
+test('chat rooms create join message media react and member only access', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN2}` };
+  const h3 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN3}` };
+  assert.equal((await fetch(`${base}/rooms`)).status, 401);
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Gym dost', displayName: 'Aviral', avatarId: 'male-01' }) })).json();
+  const room = created.room;
+  assert.equal(room.name, 'Gym dost');
+  assert.match(room.inviteCode, /^[A-Z0-9]{6}$/);
+  const joined = await (await fetch(`${base}/rooms/join`, { method: 'POST', headers: h2, body: JSON.stringify({ code: room.inviteCode, displayName: 'Dost', avatarId: 'female-01' }) })).json();
+  assert.equal(joined.room.memberCount, 2);
+  const text = await (await fetch(`${base}/rooms/${room.id}/messages`, { method: 'POST', headers: h1, body: JSON.stringify({ kind: 'text', text: 'Protein ho gaya?' }) })).json();
+  assert.equal(text.message.senderName, 'Aviral');
+  const reply = await (await fetch(`${base}/rooms/${room.id}/messages`, { method: 'POST', headers: h2, body: JSON.stringify({ kind: 'text', text: 'Haan bhai', replyTo: text.message.id }) })).json();
+  assert.equal(reply.message.replyTo.text, 'Protein ho gaya?');
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(300, 3)]);
+  const image = await (await fetch(`${base}/rooms/${room.id}/messages`, { method: 'POST', headers: h2, body: JSON.stringify({ kind: 'image', mimeType: 'image/png', dataBase64: png.toString('base64'), text: 'Thali' }) })).json();
+  assert.equal(image.message.kind, 'image');
+  const media = await fetch(`${base}/rooms/${room.id}/messages/${image.message.id}/media`, { headers: h1 });
+  assert.equal(media.status, 200);
+  assert.equal((await media.arrayBuffer()).byteLength, png.length);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/messages/${image.message.id}/media`, { headers: h3 })).status, 404);
+  const voice = await (await fetch(`${base}/rooms/${room.id}/messages`, { method: 'POST', headers: h1, body: JSON.stringify({ kind: 'voice', mimeType: 'audio/m4a', dataBase64: Buffer.alloc(400, 5).toString('base64'), durationMs: 4200 }) })).json();
+  assert.equal(voice.message.durationMs, 4200);
+  const reacted = await (await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}/react`, { method: 'POST', headers: h2, body: JSON.stringify({ emoji: '❤️' }) })).json();
+  assert.equal(reacted.message.reactions.length, 1);
+  const roomsForTwo = await (await fetch(`${base}/rooms`, { headers: h2 })).json();
+  assert.ok(roomsForTwo.rooms[0].unread >= 1);
+  await fetch(`${base}/rooms/${room.id}/read`, { method: 'POST', headers: h2, body: '{}' });
+  const afterRead = await (await fetch(`${base}/rooms`, { headers: h2 })).json();
+  assert.equal(afterRead.rooms[0].unread, 0);
+  const edited = await (await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}`, { method: 'PUT', headers: h1, body: JSON.stringify({ text: 'Protein pura?' }) })).json();
+  assert.equal(edited.message.text, 'Protein pura?');
+  assert.equal((await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}`, { method: 'DELETE', headers: h2 })).status, 403);
+  const deleted = await (await fetch(`${base}/rooms/${room.id}/messages/${voice.message.id}`, { method: 'DELETE', headers: h1 })).json();
+  assert.equal(deleted.message.deleted, true);
+  const history = await (await fetch(`${base}/rooms/${room.id}/messages`, { headers: h2 })).json();
+  assert.equal(history.messages.length, 4);
+});
+
+test('chat rooms realtime socket delivers message and typing', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN2}` };
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Live room', displayName: 'Aviral' }) })).json();
+  await fetch(`${base}/rooms/join`, { method: 'POST', headers: h2, body: JSON.stringify({ code: created.room.inviteCode, displayName: 'Dost' }) });
+  const events = [];
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/rooms/socket`);
+  t.after(() => { try { ws.close(); } catch {} });
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  ws.onmessage = event => events.push(JSON.parse(event.data));
+  ws.send(JSON.stringify({ type: 'auth', token: TOKEN2 }));
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.ok(events.some(event => event.type === 'ready'));
+  await fetch(`${base}/rooms/${created.room.id}/messages`, { method: 'POST', headers: h1, body: JSON.stringify({ kind: 'text', text: 'Live hello' }) });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.ok(events.some(event => event.type === 'message' && event.message.text === 'Live hello'));
+});
+
+test('chat rooms wallpaper icon pins and pin room ordering', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN2}` };
+  const h3 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN3}` };
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(300, 3)]);
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 4)]);
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Wallpaper room', displayName: 'Aviral' }) })).json();
+  const room = created.room;
+  assert.equal(room.wallpaper, null);
+  assert.equal(room.icon, null);
+  assert.equal(room.pinned, false);
+  assert.deepEqual(room.pinnedMessageIds, []);
+  await fetch(`${base}/rooms/join`, { method: 'POST', headers: h2, body: JSON.stringify({ code: room.inviteCode, displayName: 'Dost' }) });
+  const text = await (await fetch(`${base}/rooms/${room.id}/messages`, { method: 'POST', headers: h1, body: JSON.stringify({ kind: 'text', text: 'Pin karo isko' }) })).json();
+
+  // Wallpaper preset by a member, with a system message for everyone.
+  const preset = await fetch(`${base}/rooms/${room.id}/wallpaper`, { method: 'PUT', headers: h2, body: JSON.stringify({ kind: 'preset', id: 'matcha' }) });
+  assert.equal(preset.status, 200);
+  const presetBody = await preset.json();
+  assert.equal(presetBody.wallpaper.kind, 'preset');
+  assert.equal(presetBody.wallpaper.id, 'matcha');
+  assert.equal(presetBody.wallpaper.updatedBy, 'Dost');
+  assert.equal(typeof presetBody.wallpaper.updatedAt, 'number');
+  assert.equal(presetBody.message.kind, 'system');
+  assert.equal(presetBody.message.text, 'Dost ne background badla');
+  assert.equal(presetBody.room.wallpaper.id, 'matcha');
+  assert.equal((await fetch(`${base}/rooms/${room.id}/wallpaper`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'preset', id: 'neon' }) })).status, 400);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/wallpaper`, { method: 'PUT', headers: h3, body: JSON.stringify({ kind: 'preset', id: 'sunset' }) })).status, 404);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/wallpaper/media`, { headers: h1 })).status, 404);
+  const roomsForOne = await (await fetch(`${base}/rooms`, { headers: h1 })).json();
+  assert.equal(roomsForOne.rooms[0].wallpaper.id, 'matcha');
+
+  // Wallpaper photo is stored, served to members only and replaced cleanly.
+  const photo = await (await fetch(`${base}/rooms/${room.id}/wallpaper`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'photo', mimeType: 'image/png', dataBase64: png.toString('base64') }) })).json();
+  assert.equal(photo.wallpaper.kind, 'photo');
+  assert.equal(photo.wallpaper.id, undefined);
+  assert.equal(photo.wallpaper.updatedBy, 'Aviral');
+  assert.equal(photo.message.text, 'Aviral ne background badla');
+  const wallpaperMedia = await fetch(`${base}/rooms/${room.id}/wallpaper/media`, { headers: h2 });
+  assert.equal(wallpaperMedia.status, 200);
+  assert.equal(wallpaperMedia.headers.get('content-type'), 'image/png');
+  assert.equal((await wallpaperMedia.arrayBuffer()).byteLength, png.length);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/wallpaper/media`, { headers: h3 })).status, 404);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/wallpaper`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'photo', mimeType: 'image/png', dataBase64: jpeg.toString('base64') }) })).status, 400);
+  await fetch(`${base}/rooms/${room.id}/wallpaper`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'photo', mimeType: 'image/jpeg', dataBase64: jpeg.toString('base64') }) });
+  const replaced = await fetch(`${base}/rooms/${room.id}/wallpaper/media`, { headers: h2 });
+  assert.equal(replaced.headers.get('content-type'), 'image/jpeg');
+  assert.equal((await replaced.arrayBuffer()).byteLength, jpeg.length);
+
+  // Room icon emoji, preset and photo, members only.
+  const emoji = await (await fetch(`${base}/rooms/${room.id}/icon`, { method: 'PUT', headers: h2, body: JSON.stringify({ kind: 'emoji', value: '🌿' }) })).json();
+  assert.deepEqual(
+    { kind: emoji.icon.kind, value: emoji.icon.value, updatedBy: emoji.icon.updatedBy },
+    { kind: 'emoji', value: '🌿', updatedBy: 'Dost' },
+  );
+  assert.equal(emoji.message.kind, 'system');
+  assert.equal(emoji.message.text, 'Dost ne group icon badla');
+  assert.equal((await fetch(`${base}/rooms/${room.id}/icon`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'emoji', value: '🌿 🌿' }) })).status, 400);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/icon`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'preset', value: '../secret' }) })).status, 400);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/icon`, { method: 'PUT', headers: h3, body: JSON.stringify({ kind: 'emoji', value: '🔥' }) })).status, 404);
+  const iconPreset = await (await fetch(`${base}/rooms/${room.id}/icon`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'preset', value: 'male-01' }) })).json();
+  assert.equal(iconPreset.icon.kind, 'preset');
+  assert.equal(iconPreset.icon.value, 'male-01');
+  const iconPhoto = await (await fetch(`${base}/rooms/${room.id}/icon`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'photo', mimeType: 'image/png', dataBase64: png.toString('base64') }) })).json();
+  assert.equal(iconPhoto.icon.kind, 'photo');
+  assert.equal(iconPhoto.icon.value, undefined);
+  const iconMedia = await fetch(`${base}/rooms/${room.id}/icon/media`, { headers: h2 });
+  assert.equal(iconMedia.status, 200);
+  assert.equal(iconMedia.headers.get('content-type'), 'image/png');
+  assert.equal((await iconMedia.arrayBuffer()).byteLength, png.length);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/icon/media`, { headers: h3 })).status, 404);
+  const summary = await (await fetch(`${base}/rooms`, { headers: h2 })).json();
+  assert.equal(summary.rooms[0].icon.kind, 'photo');
+  assert.equal(summary.rooms[0].wallpaper.kind, 'photo');
+
+  // Pin and unpin a message, with system messages in history.
+  assert.equal((await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}/pin`, { method: 'POST', headers: h3, body: JSON.stringify({ pinned: true }) })).status, 404);
+  const pinned = await (await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}/pin`, { method: 'POST', headers: h2, body: JSON.stringify({ pinned: true }) })).json();
+  assert.equal(pinned.pinned, true);
+  assert.deepEqual(pinned.pinnedMessageIds, [text.message.id]);
+  assert.equal(pinned.message.kind, 'system');
+  assert.equal(pinned.message.text, 'Dost ne message pin kiya');
+  const history = await (await fetch(`${base}/rooms/${room.id}/messages`, { headers: h1 })).json();
+  assert.deepEqual(history.pinnedMessageIds, [text.message.id]);
+  const systemTexts = history.messages.filter(message => message.kind === 'system').map(message => message.text);
+  assert.ok(systemTexts.includes('Dost ne background badla'));
+  assert.ok(systemTexts.includes('Dost ne group icon badla'));
+  assert.ok(systemTexts.includes('Dost ne message pin kiya'));
+  const unpinned = await (await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}/pin`, { method: 'POST', headers: h1, body: JSON.stringify({ pinned: false }) })).json();
+  assert.deepEqual(unpinned.pinnedMessageIds, []);
+  assert.equal(unpinned.message.text, 'Aviral ne message pin hataya');
+  await fetch(`${base}/rooms/${room.id}/messages/${text.message.id}/pin`, { method: 'POST', headers: h1, body: JSON.stringify({ pinned: true }) });
+  const pinnedSummary = await (await fetch(`${base}/rooms`, { headers: h1 })).json();
+  assert.deepEqual(pinnedSummary.rooms[0].pinnedMessageIds, [text.message.id]);
+
+  // Pin room is per user and pinned rooms sort before recent rooms.
+  const second = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Newer room', displayName: 'Aviral' }) })).json();
+  const beforePin = await (await fetch(`${base}/rooms`, { headers: h1 })).json();
+  assert.equal(beforePin.rooms[0].id, second.room.id);
+  assert.equal((await fetch(`${base}/rooms/${room.id}/pin-room`, { method: 'POST', headers: h3, body: JSON.stringify({ pinned: true }) })).status, 404);
+  const pinRoom = await (await fetch(`${base}/rooms/${room.id}/pin-room`, { method: 'POST', headers: h1, body: JSON.stringify({ pinned: true }) })).json();
+  assert.equal(pinRoom.pinned, true);
+  assert.equal(pinRoom.room.pinned, true);
+  const afterPin = await (await fetch(`${base}/rooms`, { headers: h1 })).json();
+  assert.equal(afterPin.rooms[0].id, room.id);
+  assert.equal(afterPin.rooms[0].pinned, true);
+  assert.equal(afterPin.rooms[1].pinned, false);
+  const forTwo = await (await fetch(`${base}/rooms`, { headers: h2 })).json();
+  assert.equal(forTwo.rooms[0].pinned, false);
+  await fetch(`${base}/rooms/${room.id}/pin-room`, { method: 'POST', headers: h1, body: JSON.stringify({ pinned: false }) });
+  const afterUnpin = await (await fetch(`${base}/rooms`, { headers: h1 })).json();
+  assert.equal(afterUnpin.rooms[0].id, second.room.id);
+});
+
+test('chat rooms wallpaper pins and icon broadcast to all members including changer', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN2}` };
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Broadcast room', displayName: 'Aviral' }) })).json();
+  await fetch(`${base}/rooms/join`, { method: 'POST', headers: h2, body: JSON.stringify({ code: created.room.inviteCode, displayName: 'Dost' }) });
+  const text = await (await fetch(`${base}/rooms/${created.room.id}/messages`, { method: 'POST', headers: h1, body: JSON.stringify({ kind: 'text', text: 'Broadcast pin' }) })).json();
+  const connect = async token => {
+    const events = [];
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/rooms/socket`);
+    t.after(() => { try { ws.close(); } catch {} });
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    ws.onmessage = event => events.push(JSON.parse(event.data));
+    ws.send(JSON.stringify({ type: 'auth', token }));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return events;
+  };
+  const changerEvents = await connect(TOKEN);
+  const memberEvents = await connect(TOKEN2);
+  await fetch(`${base}/rooms/${created.room.id}/wallpaper`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'preset', id: 'farm-night' }) });
+  await fetch(`${base}/rooms/${created.room.id}/messages/${text.message.id}/pin`, { method: 'POST', headers: h1, body: JSON.stringify({ pinned: true }) });
+  await fetch(`${base}/rooms/${created.room.id}/icon`, { method: 'PUT', headers: h1, body: JSON.stringify({ kind: 'emoji', value: '🌙' }) });
+  await new Promise(resolve => setTimeout(resolve, 400));
+  for (const events of [changerEvents, memberEvents]) {
+    assert.ok(events.some(event => event.type === 'wallpaper' && event.wallpaper.id === 'farm-night'));
+    assert.ok(events.some(event => event.type === 'pins' && event.pinnedMessageIds.includes(text.message.id)));
+    assert.ok(events.some(event => event.type === 'room_icon' && event.icon.value === '🌙'));
+    assert.ok(events.some(event => event.type === 'message' && event.message.kind === 'system' && event.message.text === 'Aviral ne background badla'));
+    assert.ok(events.some(event => event.type === 'message' && event.message.kind === 'system' && event.message.text === 'Aviral ne message pin kiya'));
+    assert.ok(events.some(event => event.type === 'message' && event.message.kind === 'system' && event.message.text === 'Aviral ne group icon badla'));
+  }
+});
+
+test('chat room photo filter bakes and bad photo keeps original', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Filter room', displayName: 'Aviral' }) })).json();
+  const gradientPng = 'iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAACXBIWXMAAAABAAAAAQBPJcTWAAADEElEQVR4nO2di04CMRBFu7r//8UKWrCkDrPvebW9JzEYLq50hp62mMh0S9N9SvcEfJi/0pw+03f6SDfv5zIk8/dv+TP3ND0aAWx5NKAUv9xCSXa8FFTPgKwjKMmGfwoqt7QhQA9WQZnSkDwToCQ9WAXRhkBJeuxSUD0bgCybCqIZ1gVZdimIy7AuyHBIQdzaAK5xWEFcBs5zWkE4PctwSUF1hq3qOUQURN/GAPsRU1Cd4fS8HzEFcecFNGEbcQXRDEpa56WgzFJhr+oJW9Vl3v4ipjkboKR31BWE0/M6Jgrirg2emCqInhegJAcF1RlOz44Kwun5iZuCuPPCiEpyVRBOz0EUNPLpOYyCuEaOQCgFcVnvSgqpILpD6llJYRW0lPVGeAXR2dCbksIriNsh9aSk5hRUsl6aYKagtezsDOtBSaYK0phhrW9Vm1UQNxtapGkFcVlr7FLQWuatIC5rSUm7FRRdT/VjWtqqdqWgpd8bmS4VVGfRt6pdKojeF1lJQyiong3R6F5BNIu2LgyhIC6Lsi4MpSBubfBmOAVxmSfDKojeeilpaAXVmddWFQoimXUToCAmszw9Q0ELmdW6AAVtZNpK6kZBa9nVF0nJNQihIM3iST4nDSVdVlArxZMai7SSRBTUSvEkxyLaAO8CWRdPIpPaqkJBF8YicXqGggTGcqUJUJBQdlZJUJDgWPLX0SZAQQpjOaIkKEgpK99vNgAK0h3LlpKgIOWxbG1VoSDj7K0BUJDdWLitKhRkPBaqJCjIKStNgIIcx5mbAAU5jxMKcs6gIOdxzjngZgGKZ6Sg9EfeHEUsUOTiSWSvBpQ7W/rvKd7FE1PQWhNQPCMFUbKSIhQocvEkssUGlCbUP4DiGSiIkh9EP+YExTNQEKWsCyieoYIo9VYVxTNSEKVW0ujFM1UQJcJ7SN7Fk8hONyBTb1VHLJ6Lgrgm5AuNWDxXBdXkC2l9IFzk4klkIg0olHVhlOKFUBCFnp57Ll4YBVHyhZc+JLSn4klkKg0o0NNzb8WTeJGoNiAjeXq2zixeJD8356lspeZZowAAAABJRU5ErkJggg==';
+  const originalBytes = Buffer.from(gradientPng, 'base64').length;
+  const filtered = await (await fetch(`${base}/rooms/${created.room.id}/messages`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ kind: 'image', mimeType: 'image/png', dataBase64: gradientPng, filter: 'mono', filterIntensity: 1 }),
+  })).json();
+  assert.equal(filtered.message.kind, 'image');
+  assert.notEqual(filtered.message.bytes, originalBytes);
+  const media = await fetch(`${base}/rooms/${created.room.id}/messages/${filtered.message.id}/media`, { headers: h1 });
+  assert.equal(media.status, 200);
+  assert.equal((await media.arrayBuffer()).byteLength, filtered.message.bytes);
+  // A file with only a PNG header cannot be filtered. The message still
+  // sends with the original bytes.
+  const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(300, 3)]);
+  const kept = await (await fetch(`${base}/rooms/${created.room.id}/messages`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ kind: 'image', mimeType: 'image/png', dataBase64: fakePng.toString('base64'), filter: 'vivid', filterIntensity: 0.5 }),
+  })).json();
+  assert.equal(kept.message.kind, 'image');
+  assert.equal(kept.message.bytes, fakePng.length);
+});
+
+test('chat room face lens bakes into photo and lens stash validates', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Lens room', displayName: 'Aviral' }) })).json();
+  const overlayPng = 'iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAACXBIWXMAAAABAAAAAQBPJcTWAAADEElEQVR4nO2di04CMRBFu7r//8UKWrCkDrPvebW9JzEYLq50hp62mMh0S9N9SvcEfJi/0pw+03f6SDfv5zIk8/dv+TP3ND0aAWx5NKAUv9xCSXa8FFTPgKwjKMmGfwoqt7QhQA9WQZnSkDwToCQ9WAXRhkBJeuxSUD0bgCybCqIZ1gVZdimIy7AuyHBIQdzaAK5xWEFcBs5zWkE4PctwSUF1hq3qOUQURN/GAPsRU1Cd4fS8HzEFcecFNGEbcQXRDEpa56WgzFJhr+oJW9Vl3v4ipjkboKR31BWE0/M6Jgrirg2emCqInhegJAcF1RlOz44Kwun5iZuCuPPCiEpyVRBOz0EUNPLpOYyCuEaOQCgFcVnvSgqpILpD6llJYRW0lPVGeAXR2dCbksIriNsh9aSk5hRUsl6aYKagtezsDOtBSaYK0phhrW9Vm1UQNxtapGkFcVlr7FLQWuatIC5rSUm7FRRdT/VjWtqqdqWgpd8bmS4VVGfRt6pdKojeF1lJQyiong3R6F5BNIu2LgyhIC6Lsi4MpSBubfBmOAVxmSfDKojeeilpaAXVmddWFQoimXUToCAmszw9Q0ELmdW6AAVtZNpK6kZBa9nVF0nJNQihIM3iST4nDSVdVlArxZMai7SSRBTUSvEkxyLaAO8CWRdPIpPaqkJBF8YicXqGggTGcqUJUJBQdlZJUJDgWPLX0SZAQQpjOaIkKEgpK99vNgAK0h3LlpKgIOWxbG1VoSDj7K0BUJDdWLitKhRkPBaqJCjIKStNgIIcx5mbAAU5jxMKcs6gIOdxzjngZgGKZ6Sg9EfeHEUsUOTiSWSvBpQ7W/rvKd7FE1PQWhNQPCMFUbKSIhQocvEkssUGlCbUP4DiGSiIkh9EP+YExTNQEKWsCyieoYIo9VYVxTNSEKVW0ujFM1UQJcJ7SN7Fk8hONyBTb1VHLJ6Lgrgm5AuNWDxXBdXkC2l9IFzk4klkIg0olHVhlOKFUBCFnp57Ll4YBVHyhZc+JLSn4klkKg0o0NNzb8WTeJGoNiAjeXq2zixeJD8356lspeZZowAAAABJRU5ErkJggg==';
+  const originalBytes = Buffer.from(overlayPng, 'base64').length;
+  const face = { bounds: { x: 0.25, y: 0.2, width: 0.5, height: 0.5 }, landmarks: {}, rollAngle: 0 };
+  const redOverlayPng = 'iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAACXBIWXMAAAABAAAAAQBPJcTWAAAA60lEQVR4nO3RwQkAIBDAsBPc/++0OkYeNhMUuu7MmTBbB/yuAVgDsAZgDcAagDUAawDWAKwBWAOwBmANwBqANQBrANYArAFYA7AGYA3AGoA1AGsA1gCsAVgDsAZgDcAagDUAawDWAKwBWAOwBmANwBqANQBrANYArAFYA7AGYA3AGoA1AGsA1gCsAVgDsAZgDcAagDUAawDWAKwBWAOwBmANwBqANQBrANYArAFYA7AGYA3AGoA1AGsA1gCsAVgDsAZgDcAagDUAawDWAKwBWAOwBmANwBqANQBrANYArAFYA7AGYA3AGoA1AHtxawMWp/zdDgAAAABJRU5ErkJggg==';
+  const lensed = await (await fetch(`${base}/rooms/${created.room.id}/messages`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({
+      kind: 'image', mimeType: 'image/png', dataBase64: overlayPng,
+      lensSpec: { lensId: 'cat-ears', mirrored: true, faces: [face] },
+      lensOverlayBase64: redOverlayPng,
+    }),
+  })).json();
+  assert.equal(lensed.message.kind, 'image');
+  assert.notEqual(lensed.message.bytes, originalBytes);
+  // Junk lens data is ignored. The photo still sends untouched.
+  const junk = await (await fetch(`${base}/rooms/${created.room.id}/messages`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({
+      kind: 'image', mimeType: 'image/png', dataBase64: overlayPng,
+      lensSpec: { lensId: 'cat-ears', faces: [{ bounds: { x: 9, y: 9, width: 9, height: 9 } }] },
+      lensOverlayBase64: 'not-a-png',
+    }),
+  })).json();
+  assert.equal(junk.message.bytes, originalBytes);
+  const stash = await fetch(`${base}/rooms/${created.room.id}/lens-stash`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({
+      track: { lensId: 'cap', mirrored: true, samples: [{ tMs: 0, faces: [face] }, { tMs: 500, faces: [face] }] },
+      overlayBase64: redOverlayPng,
+    }),
+  });
+  assert.equal(stash.status, 201);
+  assert.match((await stash.json()).stashId, /^[0-9a-f-]{36}$/i);
+  const badStash = await fetch(`${base}/rooms/${created.room.id}/lens-stash`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ track: { lensId: 'nope', samples: [] }, overlayBase64: overlayPng }),
+  });
+  assert.equal(badStash.status, 400);
+});
+
+test('AI chat conversations create list rename delete owner isolation auto title and modes', async t => {
+  const seenBodies = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      seenBodies.push(JSON.parse(Buffer.concat(chunks).toString()));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, result: { response: 'Samajh gaya bhai.' } }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const { base } = await startServer(t, {
+    CLOUDFLARE_API_TOKEN: 'test-token',
+    CLOUDFLARE_ACCOUNT_ID: 'test-account',
+    CLOUDFLARE_AI_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
+    COHERE_API_KEY: '',
+    GEMINI_API_KEY: '',
+  });
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN2}` };
+  assert.equal((await fetch(`${base}/chat/conversations`)).status, 401);
+  assert.equal((await fetch(`${base}/chat/conversations`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+
+  const createdA = await fetch(`${base}/chat/conversations`, { method: 'POST', headers: h1, body: '{}' });
+  assert.equal(createdA.status, 201);
+  const a = (await createdA.json()).conversation;
+  assert.equal(a.title, 'Nayi baat');
+  assert.equal(a.messageCount, 0);
+  assert.equal(a.lastMessage, null);
+  const b = (await (await fetch(`${base}/chat/conversations`, { method: 'POST', headers: h1, body: '{}' })).json()).conversation;
+
+  const listed = await (await fetch(`${base}/chat/conversations`, { headers: h1 })).json();
+  assert.deepEqual(listed.conversations.map(row => row.id), [b.id, a.id]);
+  assert.equal(listed.smartAvailable, false);
+  assert.deepEqual((await (await fetch(`${base}/chat/conversations`, { headers: h2 })).json()).conversations, []);
+
+  const longTitle = 'x'.repeat(120);
+  const renamed = await (await fetch(`${base}/chat/conversations/${a.id}`, { method: 'PUT', headers: h1, body: JSON.stringify({ title: `  ${longTitle}  ` }) })).json();
+  assert.equal(renamed.conversation.title.length, 80);
+  assert.equal((await fetch(`${base}/chat/conversations/${a.id}`, { method: 'PUT', headers: h1, body: JSON.stringify({ title: '   ' }) })).status, 400);
+  // Owner isolation: another user cannot read, rename or delete it.
+  assert.equal((await fetch(`${base}/chat/conversations/${a.id}`, { headers: h2 })).status, 404);
+  assert.equal((await fetch(`${base}/chat/conversations/${a.id}`, { method: 'PUT', headers: h2, body: JSON.stringify({ title: 'Chori' }) })).status, 404);
+  assert.equal((await fetch(`${base}/chat/conversations/${a.id}`, { method: 'DELETE', headers: h2 })).status, 404);
+
+  const send = async payload => {
+    const res = await fetch(`${base}/chat`, { method: 'POST', headers: h1, body: JSON.stringify({ context: 'Protein 15 g of 110 g.', sessionId: 's1', ...payload }) });
+    return { status: res.status, body: await res.json() };
+  };
+  const longQuestion = 'Mera protein aaj kitna bacha hai aur dinner me kya khaun please batao';
+  const inB = await send({ message: longQuestion, clientMessageId: 'conv-b-0001', conversationId: b.id, mode: 'fast' });
+  assert.equal(inB.status, 200);
+  assert.equal(inB.body.conversationId, b.id);
+  assert.equal(inB.body.provider, 'cloudflare');
+  assert.equal(inB.body.modeUsed, 'fast');
+  assert.equal(inB.body.smartAvailable, false);
+  assert.equal(inB.body.conversation.title, longQuestion.slice(0, 42).trim());
+  assert.equal(inB.body.conversation.messageCount, 2);
+  assert.equal(inB.body.conversation.lastMessage, 'Samajh gaya bhai.');
+
+  // Smart asked for with no Cohere key still answers, honestly as fast.
+  const smartNoKey = await send({ message: 'A wali baat', clientMessageId: 'conv-a-0001', conversationId: a.id, mode: 'smart' });
+  assert.equal(smartNoKey.status, 200);
+  assert.equal(smartNoKey.body.provider, 'cloudflare');
+  assert.equal(smartNoKey.body.modeUsed, 'fast');
+  assert.equal(smartNoKey.body.smartAvailable, false);
+  assert.equal(smartNoKey.body.conversation.title, 'x'.repeat(80), 'renamed title is not auto overwritten');
+
+  const againA = await send({ message: 'A me dusra sawal', clientMessageId: 'conv-a-0002', conversationId: a.id, mode: 'fast' });
+  assert.equal(againA.status, 200);
+  const lastUpstream = seenBodies.at(-1);
+  const upstreamText = lastUpstream.messages.map(row => row.content).join('\n');
+  assert.match(upstreamText, /A wali baat/);
+  assert.doesNotMatch(upstreamText, /Mera protein aaj/, 'history context stays inside its conversation');
+
+  const messagesA = await (await fetch(`${base}/chat/conversations/${a.id}`, { headers: h1 })).json();
+  assert.equal(messagesA.messages.length, 4);
+  assert.ok(messagesA.messages.every(row => row.conversationId === a.id));
+
+  // Invalid and missing conversation ids each start a fresh conversation.
+  const invalid = await send({ message: 'Nayi shuruaat', clientMessageId: 'conv-new-01', conversationId: 'not-mine-at-all', mode: 'fast' });
+  assert.equal(invalid.status, 200);
+  assert.notEqual(invalid.body.conversationId, 'not-mine-at-all');
+  assert.equal(invalid.body.conversation.title, 'Nayi shuruaat');
+  const missing = await send({ message: 'Bina id wali baat', clientMessageId: 'conv-new-02', mode: 'fast' });
+  assert.equal(missing.status, 200);
+  assert.notEqual(missing.body.conversationId, invalid.body.conversationId);
+
+  const history = await (await fetch(`${base}/chat/history`, { headers: h1 })).json();
+  assert.equal(history.conversationId, missing.body.conversationId);
+  assert.equal(history.messages.length, 2);
+  assert.equal(history.conversations[0].id, missing.body.conversationId);
+  assert.equal(history.conversations.length, 4);
+
+  const deleted = await fetch(`${base}/chat/conversations/${b.id}`, { method: 'DELETE', headers: h1 });
+  assert.equal(deleted.status, 200);
+  assert.equal((await fetch(`${base}/chat/conversations/${b.id}`, { headers: h1 })).status, 404);
+  const afterDelete = await (await fetch(`${base}/chat/conversations`, { headers: h1 })).json();
+  assert.ok(!afterDelete.conversations.some(row => row.id === b.id));
+
+  await fetch(`${base}/chat/history`, { method: 'DELETE', headers: h1 });
+  assert.deepEqual((await (await fetch(`${base}/chat/conversations`, { headers: h1 })).json()).conversations, []);
+});
+
+test('AI chat old history migrates into one conversation per user', async t => {
+  const { base } = await startServer(t, {}, {
+    seedDb(db) {
+      db.exec('CREATE TABLE chat_history (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL, client_message_id TEXT)');
+      const insert = db.prepare('INSERT INTO chat_history (id, user_id, role, content, created_at, client_message_id) VALUES (?, ?, ?, ?, ?, ?)');
+      insert.run('old-1', 'user-1', 'user', 'Purana protein wala sawal hai ye bahut lamba wala message hai sach me', 1000, null);
+      insert.run('old-2', 'user-1', 'assistant', 'Purana jawab', 2000, null);
+      insert.run('old-3', 'user-2', 'assistant', 'Sirf jawab hai', 3000, null);
+    },
+  });
+  const h1 = { Authorization: `Bearer ${TOKEN}` };
+  const h2 = { Authorization: `Bearer ${TOKEN2}` };
+  const listed = await (await fetch(`${base}/chat/conversations`, { headers: h1 })).json();
+  assert.equal(listed.conversations.length, 1);
+  assert.equal(listed.conversations[0].title, 'Purana protein wala sawal hai ye bahut lam');
+  assert.equal(listed.conversations[0].messageCount, 2);
+  assert.equal(listed.conversations[0].lastMessage, 'Purana jawab');
+  assert.equal(listed.conversations[0].createdAt, 1000);
+  assert.equal(listed.conversations[0].updatedAt, 2000);
+  const history = await (await fetch(`${base}/chat/history`, { headers: h1 })).json();
+  assert.equal(history.conversationId, listed.conversations[0].id);
+  assert.equal(history.messages.length, 2);
+  const listedTwo = await (await fetch(`${base}/chat/conversations`, { headers: h2 })).json();
+  assert.equal(listedTwo.conversations.length, 1);
+  assert.equal(listedTwo.conversations[0].title, 'Purani baat');
+  // Listing again must not migrate twice.
+  const listedAgain = await (await fetch(`${base}/chat/conversations`, { headers: h1 })).json();
+  assert.equal(listedAgain.conversations.length, 1);
+});
+
+test('AI chat photo and transcribe honest errors without Gemini and bad input', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(300, 3)]);
+  const photo = await fetch(`${base}/chat`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ message: 'Ye thali kaisi hai?', context: 'ctx', sessionId: 's1', clientMessageId: 'photo-none-1', image: { mimeType: 'image/png', dataBase64: png.toString('base64') } }),
+  });
+  assert.equal(photo.status, 503);
+  assert.equal((await photo.json()).code, 'chat_photo_unavailable');
+  const badPhoto = await fetch(`${base}/chat`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ message: 'Ye kya hai?', context: 'ctx', sessionId: 's1', clientMessageId: 'photo-bad-01', image: { mimeType: 'image/png', dataBase64: Buffer.alloc(300, 7).toString('base64') } }),
+  });
+  assert.equal(badPhoto.status, 400);
+  assert.equal((await badPhoto.json()).code, 'chat_bad_image');
+  assert.deepEqual((await (await fetch(`${base}/chat/conversations`, { headers: h1 })).json()).conversations, []);
+
+  assert.equal((await fetch(`${base}/chat/transcribe`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mimeType: 'audio/m4a', audioBase64: Buffer.alloc(400, 5).toString('base64') }),
+  })).status, 401);
+  const badAudio = await fetch(`${base}/chat/transcribe`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ mimeType: 'audio/nope', audioBase64: Buffer.alloc(400, 5).toString('base64') }),
+  });
+  assert.equal(badAudio.status, 400);
+  assert.equal((await badAudio.json()).code, 'chat_transcribe_bad_audio');
+  const missingAudio = await fetch(`${base}/chat/transcribe`, {
+    method: 'POST', headers: h1, body: JSON.stringify({ mimeType: 'audio/m4a' }),
+  });
+  assert.equal(missingAudio.status, 400);
+  const tooBig = await fetch(`${base}/chat/transcribe`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ mimeType: 'audio/m4a', audioBase64: Buffer.alloc(2 * 1024 * 1024 + 300, 5).toString('base64') }),
+  });
+  assert.equal(tooBig.status, 413);
+  assert.equal((await tooBig.json()).code, 'chat_transcribe_too_large');
+  const unavailable = await fetch(`${base}/chat/transcribe`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ mimeType: 'audio/m4a', audioBase64: Buffer.alloc(400, 5).toString('base64') }),
+  });
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).code, 'chat_transcribe_unavailable');
+});
+
+test('AI chat photo question uses Gemini and transcribe returns transcript', async t => {
+  const prompts = [];
+  const upstream = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      const textPart = parsed.contents[0].parts.find(part => part.text)?.text || '';
+      prompts.push(textPart);
+      assert.ok(parsed.contents[0].parts.some(part => part.inlineData));
+      const payload = textPart.includes('Transcribe this voice message')
+        ? { transcript: 'do roti aur dal khaya' }
+        : { reply: 'Thali achhi lag rahi hai. Protein andaza hai, pakka number tolne se milega.' };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const { base } = await startServer(t, {
+    GEMINI_API_KEY: 'test-key',
+    GEMINI_API_BASE: `http://127.0.0.1:${upstream.address().port}`,
+  });
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(300, 3)]);
+  const photoRes = await fetch(`${base}/chat`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({
+      message: 'Is thali me protein kitna hoga?', context: 'Protein 15 g of 110 g.', sessionId: 's1',
+      clientMessageId: 'photo-ok-001', mode: 'smart',
+      image: { mimeType: 'image/png', dataBase64: png.toString('base64') },
+    }),
+  });
+  assert.equal(photoRes.status, 200);
+  const photoBody = await photoRes.json();
+  assert.equal(photoBody.provider, 'gemini');
+  assert.equal(photoBody.modeUsed, 'photo');
+  assert.equal(photoBody.smartAvailable, false);
+  assert.match(photoBody.reply, /andaza/);
+  assert.equal(photoBody.conversation.title, 'Is thali me protein kitna hoga?');
+  assert.match(prompts[0], /Hinglish/);
+  assert.match(prompts[0], /Protein 15 g of 110 g/);
+  const stored = await (await fetch(`${base}/chat/conversations/${photoBody.conversationId}`, { headers: h1 })).json();
+  assert.equal(stored.messages[0].content, 'Is thali me protein kitna hoga?\n[Photo bheji]');
+  assert.ok(!JSON.stringify(stored).includes(png.toString('base64')), 'base64 is never stored in history');
+
+  const transcribed = await fetch(`${base}/chat/transcribe`, {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ mimeType: 'audio/m4a', audioBase64: Buffer.alloc(400, 5).toString('base64') }),
+  });
+  assert.equal(transcribed.status, 200);
+  assert.deepEqual(await transcribed.json(), { transcript: 'do roti aur dal khaya' });
+});
+
+test('room image upload keeps original bytes with a separate thumbnail', async t => {
+  const { base } = await startServer(t);
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN2}` };
+  const h3 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN3}` };
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'HD room', displayName: 'Aviral' }) })).json();
+  const room = created.room;
+  await fetch(`${base}/rooms/join`, { method: 'POST', headers: h2, body: JSON.stringify({ code: room.inviteCode, displayName: 'Dost' }) });
+
+  // A real noisy PNG above the old 5 MB limit proves the raised limit.
+  const { deflateSync } = await import('node:zlib');
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = buffer => {
+    let c = 0xffffffff;
+    for (const byte of buffer) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(data.length, 0);
+    head.write(type, 4, 'ascii');
+    const tail = Buffer.alloc(4);
+    tail.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, 'ascii'), data])), 0);
+    return Buffer.concat([head, data, tail]);
+  };
+  const width = 1400;
+  const height = 1300;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rows = [];
+  for (let y = 0; y < height; y += 1) rows.push(Buffer.concat([Buffer.from([0]), crypto.randomBytes(width * 3)]));
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.concat(rows), { level: 0 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  assert.ok(png.length > 5 * 1024 * 1024);
+  assert.ok(png.length < 25 * 1024 * 1024);
+  const originalHash = crypto.createHash('sha256').update(png).digest('hex');
+
+  const upload = await fetch(`${base}/rooms/${room.id}/messages/image?caption=${encodeURIComponent('Full HD')}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', Authorization: `Bearer ${TOKEN}` },
+    body: png,
+  });
+  assert.equal(upload.status, 201);
+  const uploaded = await upload.json();
+  assert.equal(uploaded.message.kind, 'image');
+  assert.equal(uploaded.message.bytes, png.length);
+  assert.equal(uploaded.message.mimeType, 'image/png');
+
+  const media = await fetch(`${base}/rooms/${room.id}/messages/${uploaded.message.id}/media`, { headers: h2 });
+  assert.equal(media.status, 200);
+  const downloaded = Buffer.from(await media.arrayBuffer());
+  assert.equal(crypto.createHash('sha256').update(downloaded).digest('hex'), originalHash);
+  assert.ok(downloaded.equals(png));
+  assert.equal((await fetch(`${base}/rooms/${room.id}/messages/${uploaded.message.id}/media`, { headers: h3 })).status, 404);
+
+  const thumb = await fetch(`${base}/rooms/${room.id}/messages/${uploaded.message.id}/thumb`, { headers: h2 });
+  assert.equal(thumb.status, 200);
+  assert.equal(thumb.headers.get('content-type'), 'image/jpeg');
+  const thumbBytes = Buffer.from(await thumb.arrayBuffer());
+  assert.ok(thumbBytes.length < png.length);
+  assert.notEqual(crypto.createHash('sha256').update(thumbBytes).digest('hex'), originalHash);
+
+  // HEIC originals also land byte for byte even when no thumbnail can be made.
+  const heic = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypheic', 'ascii'), crypto.randomBytes(2048)]);
+  const heicUpload = await fetch(`${base}/rooms/${room.id}/messages/image`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/heic', Authorization: `Bearer ${TOKEN2}` },
+    body: heic,
+  });
+  assert.equal(heicUpload.status, 201);
+  const heicMessage = (await heicUpload.json()).message;
+  const heicMedia = await fetch(`${base}/rooms/${room.id}/messages/${heicMessage.id}/media`, { headers: h1 });
+  const heicDownloaded = Buffer.from(await heicMedia.arrayBuffer());
+  assert.equal(
+    crypto.createHash('sha256').update(heicDownloaded).digest('hex'),
+    crypto.createHash('sha256').update(heic).digest('hex'),
+  );
+
+  const wrongType = await fetch(`${base}/rooms/${room.id}/messages/image`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', Authorization: `Bearer ${TOKEN}` },
+    body: heic,
+  });
+  assert.equal(wrongType.status, 400);
+});
+
+test('room image upload rejects files above the configured limit', async t => {
+  const { base } = await startServer(t, { ROOM_IMAGE_MAX_BYTES: String(1024 * 1024) });
+  const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+  const created = await (await fetch(`${base}/rooms`, { method: 'POST', headers: h1, body: JSON.stringify({ name: 'Limit room', displayName: 'Aviral' }) })).json();
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    crypto.randomBytes(1024 * 1024),
+  ]);
+  const upload = await fetch(`${base}/rooms/${created.room.id}/messages/image`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', Authorization: `Bearer ${TOKEN}` },
+    body: png,
+  });
+  assert.equal(upload.status, 413);
+  const history = await (await fetch(`${base}/rooms/${created.room.id}/messages`, { headers: h1 })).json();
+  assert.equal(history.messages.length, 0);
 });

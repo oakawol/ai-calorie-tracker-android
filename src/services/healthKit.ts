@@ -4,11 +4,20 @@ import { Platform } from 'react-native';
 import { localDate, parseLocalDate, shiftDate } from '../../shared/dates';
 import { sha256 } from '../../shared/sha256';
 import type { FoodLog, WeightLog } from '../../shared/types';
+import { flushHealthConnectDeletes, getHealthConnectStatus, openHealthConnectSettings, readHealthConnectStepsDetail, readHealthConnectSummary, readHealthConnectWeights, removeMealFromHealthConnect, requestHealthConnectAccess, setHealthConnectEnabled, writeMealToHealthConnect, writeWeightToHealthConnect } from './healthConnect';
+import {
+  bucketSkeleton, deriveWalkingSessions, intervalValueForWindow, mergeBucketValues,
+  paceMinPerKm, stepsRangeWindow, sumNullable,
+  type IntervalValueInput, type StepRecordInput, type StepsDetail, type StepsRange, type WalkingSession,
+} from '../../shared/stepsDetail';
+export type { StepsBucket, StepsDetail, StepsRange, WalkingSession } from '../../shared/stepsDetail';
+export const HEALTH_PROVIDER_NAME = Platform.OS === 'android' ? 'Health Connect' : 'Apple Health';
+export { openHealthConnectSettings };
 
 type HealthKit = typeof import('@kingstinct/react-native-healthkit');
 export interface HealthStatus { available: boolean; enabled: boolean; requiresDevelopmentBuild: boolean; message: string }
-export interface HealthSummary { date: string; steps: number | null; activeCalories: number | null; weightKg: number | null; sleepMinutes: number | null; workouts: number | null }
-const READ_TYPES = ['HKQuantityTypeIdentifierStepCount', 'HKQuantityTypeIdentifierActiveEnergyBurned', 'HKQuantityTypeIdentifierBodyMass'] as const;
+export interface HealthSummary { date: string; steps: number | null; activeCalories: number | null; weightKg: number | null; sleepMinutes: number | null }
+const READ_TYPES = ['HKQuantityTypeIdentifierStepCount', 'HKQuantityTypeIdentifierActiveEnergyBurned', 'HKQuantityTypeIdentifierBodyMass', 'HKQuantityTypeIdentifierDistanceWalkingRunning'] as const;
 const EXTRA_READ_TYPES = ['HKCategoryTypeIdentifierSleepAnalysis', 'HKWorkoutTypeIdentifier'] as const;
 const NUTRITION_TYPES = ['HKQuantityTypeIdentifierDietaryEnergyConsumed', 'HKQuantityTypeIdentifierDietaryProtein', 'HKQuantityTypeIdentifierDietaryCarbohydrates', 'HKQuantityTypeIdentifierDietaryFatTotal'] as const;
 const WRITE_TYPES = [...NUTRITION_TYPES, 'HKQuantityTypeIdentifierBodyMass'] as const;
@@ -42,12 +51,13 @@ function unavailableStatus(): HealthStatus {
 }
 /** Availability and app opt-in only. Apple deliberately hides read denials. */
 export async function getHealthStatus(accountId?: string): Promise<HealthStatus> {
+  if (Platform.OS === 'android') return getHealthConnectStatus(accountId);
   const module = await loadHealthKit();
   if (!module) return unavailableStatus();
   const enabled = await optedIn(accountId);
   return { available: true, enabled, requiresDevelopmentBuild: false, message: enabled
     ? 'Apple Health sync is enabled. Only data you allow in Apple Health is available; no data can also mean read access was declined.'
-    : 'Connect Apple Health to read steps, active energy, weight, sleep and workouts, and save logged meals and weight. Sync runs automatically on app open and foreground.' };
+    : 'Connect Apple Health to read steps, distance, workouts, active energy, weight and sleep, and save logged meals and weight. Sync runs automatically on app open and foreground.' };
 }
 /** Manual sync must not report success while disconnected or in Expo Go. */
 export async function requireHealthConnection(accountId?: string): Promise<HealthStatus> {
@@ -57,6 +67,7 @@ export async function requireHealthConnection(accountId?: string): Promise<Healt
 }
 /** Explicit user action: asks HealthKit to show its type-by-type permission sheet. */
 export async function requestHealthAccess(accountId?: string): Promise<HealthStatus> {
+  if (Platform.OS === 'android') return requestHealthConnectAccess(accountId);
   const module = await loadHealthKit();
   if (!module) throw new Error(unavailableStatus().message);
   const completed = await module.requestAuthorization({ toRead: [...READ_TYPES, ...EXTRA_READ_TYPES], toShare: WRITE_TYPES });
@@ -67,6 +78,7 @@ export async function requestHealthAccess(accountId?: string): Promise<HealthSta
 }
 /** Disconnects Oakawol Calorie Tracker; OS permissions are managed separately in Apple Health. */
 export async function setHealthEnabled(enabled: boolean, accountId?: string): Promise<HealthStatus> {
+  if (Platform.OS === 'android') return setHealthConnectEnabled(enabled, accountId);
   if (enabled) return requestHealthAccess(accountId);
   await AsyncStorage.setItem(settingsKey(accountId), 'false');
   return getHealthStatus(accountId);
@@ -79,26 +91,26 @@ function dateRange(date: string): { startDate: Date; endDate: Date; strictStartD
 function nonnegative(value: number | undefined): number | null { return value !== undefined && Number.isFinite(value) && value >= 0 ? value : null; }
 /** Uses HealthKit statistics, which reconcile overlapping device step/energy data. */
 export async function readHealthSummary(date: string, accountId?: string): Promise<HealthSummary> {
+  if (Platform.OS === 'android') return readHealthConnectSummary(date, accountId);
   const range = dateRange(date); const module = await connected(accountId);
-  if (!module) return { date, steps: null, activeCalories: null, weightKg: null, sleepMinutes: null, workouts: null };
+  if (!module) return { date, steps: null, activeCalories: null, weightKg: null, sleepMinutes: null };
   const sleepStart = new Date(range.startDate); sleepStart.setHours(-6, 0, 0, 0);
   const sleepEnd = new Date(range.startDate); sleepEnd.setHours(12, 0, 0, 0);
-  const [steps, energy, weight, sleep, workouts] = await Promise.all([
+  const [steps, energy, weight, sleep] = await Promise.all([
     module.queryStatisticsForQuantity(READ_TYPES[0], ['cumulativeSum'], { unit: 'count', filter: { date: range } }),
     module.queryStatisticsForQuantity(READ_TYPES[1], ['cumulativeSum'], { unit: 'kcal', filter: { date: range } }),
     module.queryQuantitySamples(READ_TYPES[2], { unit: 'kg', limit: 1, ascending: false, filter: { date: range } }),
-    module.queryCategorySamples(EXTRA_READ_TYPES[0], { limit: 0, ascending: true, filter: { date: { startDate: sleepStart, endDate: sleepEnd, strictStartDate: true, strictEndDate: true } } }).catch(() => []),
-    module.queryWorkoutSamples({ limit: 0, ascending: true, filter: { date: range } }).catch(() => []),
-  ]);
+    module.queryCategorySamples(EXTRA_READ_TYPES[0], { limit: 0, ascending: true, filter: { date: { startDate: sleepStart, endDate: sleepEnd, strictStartDate: true, strictEndDate: true } } }).catch(() => []),  ]);
   const asleep = sleep.filter(sample => [1, 3, 4, 5].includes(Number(sample.value)));
   const staged = asleep.filter(sample => Number(sample.value) >= 3);
   const intervals = (staged.length ? staged : asleep).map(sample => [Math.max(sleepStart.getTime(), sample.startDate.getTime()), Math.min(sleepEnd.getTime(), sample.endDate.getTime())] as const).filter(([a, b]) => b > a).sort((a, b) => a[0] - b[0]);
   let sleepMs = 0; let cursor = 0;
   for (const [start, end] of intervals) { const from = Math.max(start, cursor); if (end > from) sleepMs += end - from; cursor = Math.max(cursor, end); }
-  return { date, steps: nonnegative(steps.sumQuantity?.quantity), activeCalories: nonnegative(energy.sumQuantity?.quantity), weightKg: nonnegative(weight[0]?.quantity), sleepMinutes: intervals.length ? Math.round(sleepMs / 60000) : null, workouts: workouts.length };
+  return { date, steps: nonnegative(steps.sumQuantity?.quantity), activeCalories: nonnegative(energy.sumQuantity?.quantity), weightKg: nonnegative(weight[0]?.quantity), sleepMinutes: intervals.length ? Math.round(sleepMs / 60000) : null };
 }
 /** Latest external sample per local day; own exports are excluded to prevent loops. */
 export async function readHealthWeights(days = 90, accountId?: string): Promise<WeightLog[]> {
+  if (Platform.OS === 'android') return readHealthConnectWeights(days, accountId);
   if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error('Choose between 1 and 365 days of Apple Health weights.');
   const module = await connected(accountId); if (!module) return [];
   const end = dateRange(localDate()).endDate; const start = dateRange(shiftDate(localDate(), 1 - days)).startDate;
@@ -113,6 +125,135 @@ export async function readHealthWeights(days = 90, accountId?: string): Promise<
   }
   return [...dates.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
+/**
+ * Native steps detail. iOS buckets come from HKStatisticsCollectionQuery
+ * (hourly for today, daily for week/month), which reconciles overlapping
+ * iPhone + Watch data. Sessions are real walking/running/hiking workouts
+ * plus derived sessions grouped from contiguous step samples. Distance,
+ * active energy and workouts stay null when Apple Health returns nothing
+ * for them (for example before the newer permissions are granted) and the
+ * reason is explained in notes. Returns null when not connected.
+ */
+export async function readStepsDetail(range: StepsRange, accountId?: string): Promise<StepsDetail | null> {
+  if (Platform.OS === 'android') return readHealthConnectStepsDetail(range, accountId);
+  const module = await connected(accountId);
+  if (!module) return null;
+  const window = stepsRangeWindow(range);
+  const skeleton = bucketSkeleton(window);
+  const dateFilter = { startDate: window.start, endDate: window.end, strictStartDate: true, strictEndDate: true } as const;
+  const interval = window.bucketUnit === 'hour' ? { hour: 1 } : { day: 1 };
+  const notes: string[] = [];
+
+  const collection = async (type: typeof READ_TYPES[number], unit: 'count' | 'kcal' | 'm') =>
+    module.queryStatisticsCollectionForQuantity(type, ['cumulativeSum'], window.start, interval, { unit, filter: { date: dateFilter } });
+  const samples = async (type: typeof READ_TYPES[number], unit: 'count' | 'kcal' | 'm') =>
+    module.queryQuantitySamples(type, { unit, limit: 10000, ascending: false, filter: { date: dateFilter } }).catch(() => null);
+
+  const [stepStats, distanceStats, energyStats, stepSamples, distanceSamples, energySamples, workouts] = await Promise.all([
+    collection(READ_TYPES[0], 'count').catch(() => null),
+    collection(READ_TYPES[3], 'm').catch(() => null),
+    collection(READ_TYPES[1], 'kcal').catch(() => null),
+    samples(READ_TYPES[0], 'count'),
+    samples(READ_TYPES[3], 'm'),
+    samples(READ_TYPES[1], 'kcal'),
+    module.queryWorkoutSamples({ limit: 200, ascending: false, filter: { date: dateFilter } }).catch(() => null),
+  ]);
+  if (stepStats === null && stepSamples === null) {
+    throw new Error('Apple Health could not load step history. Try Sync Apple Health in Profile.');
+  }
+  if (stepSamples !== null && stepSamples.length >= 10000) {
+    notes.push('Step samples were capped for this range, so derived sessions may miss the oldest walks. Totals still come from Apple Health statistics.');
+  }
+
+  const sources = new Set<string>();
+  for (const stats of [...(stepStats ?? []), ...(distanceStats ?? []), ...(energyStats ?? [])]) {
+    for (const source of stats.sources ?? []) if (source.name) sources.add(source.name);
+  }
+  const bucketValues = (stats: typeof stepStats) =>
+    (stats ?? []).map(item => ({ start: item.startDate?.getTime() ?? NaN, value: nonnegative(item.sumQuantity?.quantity) }))
+      .filter(item => Number.isFinite(item.start));
+  const stepBuckets = mergeBucketValues(skeleton, bucketValues(stepStats));
+  const distanceBuckets = mergeBucketValues(skeleton, bucketValues(distanceStats));
+  const energyBuckets = mergeBucketValues(skeleton, bucketValues(energyStats));
+  const buckets = skeleton.map((bucket, index) => ({
+    start: bucket.start.toISOString(), end: bucket.end.toISOString(),
+    steps: stepBuckets[index] ?? null,
+    distanceMeters: distanceBuckets[index] ?? null,
+    activeCalories: energyBuckets[index] ?? null,
+  }));
+
+  const stepInputs: StepRecordInput[] = (stepSamples ?? []).map(sample => ({
+    start: sample.startDate.getTime(), end: sample.endDate.getTime(), count: sample.quantity,
+    source: sample.sourceRevision.source.name || null,
+  }));
+  const distanceInputs: IntervalValueInput[] = (distanceSamples ?? []).map(sample => ({
+    start: sample.startDate.getTime(), end: sample.endDate.getTime(), value: sample.quantity,
+    source: sample.sourceRevision.source.name || null,
+  }));
+  const energyInputs: IntervalValueInput[] = (energySamples ?? []).map(sample => ({
+    start: sample.startDate.getTime(), end: sample.endDate.getTime(), value: sample.quantity,
+    source: sample.sourceRevision.source.name || null,
+  }));
+  for (const input of [...stepInputs, ...distanceInputs]) if (input.source) sources.add(input.source);
+
+  const workoutLabels = new Map<number, string>([
+    [module.WorkoutActivityType.walking, 'Walking'],
+    [module.WorkoutActivityType.running, 'Running'],
+    [module.WorkoutActivityType.hiking, 'Hiking'],
+  ]);
+  const workoutSessions: WalkingSession[] = (await Promise.all(
+    (workouts ?? []).filter(w => workoutLabels.has(w.workoutActivityType)).slice(0, 30).map(async (workout): Promise<WalkingSession | null> => {
+    const start = workout.startDate.getTime(); const end = workout.endDate.getTime();
+    if (!(end > start)) return null;
+    const source = workout.sourceRevision.source.name || null;
+    if (source) sources.add(source);
+    const durationMinutes = workout.duration.quantity > 0 ? workout.duration.quantity / 60 : (end - start) / 60000;
+    const stepsStat = await module.queryStatisticsForQuantity(READ_TYPES[0], ['cumulativeSum'], {
+      unit: 'count',
+      filter: { date: { startDate: workout.startDate, endDate: workout.endDate, strictStartDate: true, strictEndDate: true } },
+    }).catch(() => null);
+    const distanceMeters = nonnegative(workout.totalDistance?.quantity)
+      ?? intervalValueForWindow(distanceInputs, start, end, source);
+    return {
+      id: `workout-${workout.uuid}`,
+      kind: 'workout',
+      label: workoutLabels.get(workout.workoutActivityType) ?? 'Workout',
+      start: workout.startDate.toISOString(), end: workout.endDate.toISOString(),
+      durationMinutes,
+      steps: nonnegative(stepsStat?.sumQuantity?.quantity),
+      distanceMeters,
+      activeCalories: nonnegative(workout.totalEnergyBurned?.quantity)
+        ?? intervalValueForWindow(energyInputs, start, end, source),
+      paceMinPerKm: paceMinPerKm(durationMinutes, distanceMeters),
+      source,
+    };
+    }),
+  )).filter((session): session is WalkingSession => session !== null);
+
+  const derived = deriveWalkingSessions(stepInputs, {
+    distanceRecords: distanceInputs, energyRecords: energyInputs,
+    excludeWindows: workoutSessions.map(s => ({ start: Date.parse(s.start), end: Date.parse(s.end) })),
+  });
+  const sessions = [...workoutSessions, ...derived]
+    .sort((a, b) => Date.parse(b.start) - Date.parse(a.start)).slice(0, 40);
+  if (!sessions.length) {
+    notes.push('No walking session was recorded in this range. Sessions appear from real Apple Health workouts, or are derived from contiguous step samples of 3+ minutes.');
+  }
+  if (sumNullable(distanceBuckets) === null) {
+    notes.push('Apple Health returned no distance for this range, so distance and pace are unavailable. If you connected before this update, disconnect and connect Apple Health again in Profile to allow distance and workouts.');
+  }
+
+  return {
+    range, start: window.start.toISOString(), end: window.end.toISOString(), buckets, sessions,
+    totalSteps: sumNullable(stepBuckets),
+    totalDistanceMeters: sumNullable(distanceBuckets),
+    totalActiveCalories: sumNullable(energyBuckets),
+    sources: [...sources].sort(),
+    syncedAt: new Date().toISOString(),
+    notes,
+  };
+}
+
 function ensureSharing(module: HealthKit, types: readonly (typeof WRITE_TYPES[number])[]): void {
   if (types.some(type => module.authorizationStatusFor(type) !== module.AuthorizationStatus.sharingAuthorized)) {
     throw new Error('Allow Oakawol Calorie Tracker to write nutrition and weight in Apple Health to finish syncing.');
@@ -144,6 +285,7 @@ async function clearPendingDelete(id: string, accountId?: string): Promise<void>
 }
 /** Immutable diary IDs + stable sync versions make retries idempotent in HealthKit. */
 export function writeMealToHealth(log: FoodLog, accountId?: string): Promise<void> {
+  if (Platform.OS === 'android') return writeMealToHealthConnect(log, accountId);
   return ordered(async () => {
     const module = await connected(accountId); if (!module) return;
     if (!log.id || !Object.values(log.macros).every(value => Number.isFinite(value) && value >= 0)) throw new Error('This meal has invalid nutrition values.');
@@ -167,6 +309,7 @@ export function writeMealToHealth(log: FoodLog, accountId?: string): Promise<voi
 }
 /** Deletes only samples exported for this account and diary ID. */
 export function removeMealFromHealth(id: string, accountId?: string): Promise<void> {
+  if (Platform.OS === 'android') return removeMealFromHealthConnect(id, accountId);
   return ordered(async () => {
     if (!await optedIn(accountId)) return;
     if (!id || id.length > 500) throw new Error('This meal has an invalid sync identifier.');
@@ -180,6 +323,7 @@ export function removeMealFromHealth(id: string, accountId?: string): Promise<vo
 }
 /** Retry durable deletions before exporting the current diary. No nested queue calls. */
 export function flushHealthDeletes(accountId?: string): Promise<void> {
+  if (Platform.OS === 'android') return flushHealthConnectDeletes(accountId);
   return ordered(async () => {
     const module = await connected(accountId); if (!module) return;
     for (const id of await readPendingDeletes(accountId)) {
@@ -191,6 +335,7 @@ export function flushHealthDeletes(accountId?: string): Promise<void> {
 }
 /** Imported Health samples never get exported back into HealthKit. */
 export function writeWeightToHealth(log: WeightLog, accountId?: string): Promise<void> {
+  if (Platform.OS === 'android') return writeWeightToHealthConnect(log, accountId);
   return ordered(async () => {
     if (log.note?.startsWith('Imported from Apple Health (')) return;
     const module = await connected(accountId); if (!module) return;

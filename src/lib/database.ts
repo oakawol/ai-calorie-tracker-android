@@ -1,12 +1,12 @@
-import type { AppSettingsState, BiomarkerLog, BodyLog, Food, FoodHistoryEntry, FoodLog, Milestone, ProgressPhoto, Routine, SleepLog, WeightLog, Goals, Profile, SavedFood, SavedSession, WaterLog, CoachCheckin, WorkoutLog, WorkoutPlan } from '../../shared/types';
+import type { AppSettingsState, BiomarkerLog, BodyLog, Food, FoodHistoryEntry, FoodLog, Milestone, ProgressPhoto, Routine, SleepLog, WeightLog, Goals, Profile, SavedFood, WaterLog, CoachCheckin } from '../../shared/types';
 import { buildFoodHistory, foodHistoryKey } from '../../shared/foodHistory';
 import { DEFAULT_GOALS, DEFAULT_PROFILE } from '../../shared/seed';
 import { supabase } from './supabase';
 export interface AccountData { logs: FoodLog[]; weights: WeightLog[]; goals: Goals; profile: Profile; completedDays: string[]; foodHistory: FoodHistoryEntry[]; savedFoods: SavedFood[]; waterLogs: WaterLog[]; coachCheckins: CoachCheckin[];
-  workouts: WorkoutLog[]; savedSessions: SavedSession[]; workoutPlan: WorkoutPlan | null; sleepLogs: SleepLog[]; routines: Routine[];
+  sleepLogs: SleepLog[]; routines: Routine[];
   milestones: Milestone[]; bodyLogs: BodyLog[]; biomarkers: BiomarkerLog[]; progressPhotos: ProgressPhoto[]; appSettings: AppSettingsState }
-export const DEFAULT_APP_SETTINGS: AppSettingsState = { language: 'English', unitSystem: 'metric', navigationStyle: 'floating', soundEffects: true, soundVolume: 0.7, dayCutoffHour: 0, dynamicCalories: true, fastingTracker: false, glassSizeMl: 250, waterUnit: 'ml', homeNutrients: [], wakingTime: '8:00 AM', sleepingTime: '11:00 PM', reminderFrequency: 3, automaticReminders: true, healthSourcePriority: ['Apple Health', 'Garmin', 'WHOOP', 'Google Health', 'Phone'] };
-export const emptyExtras = () => ({ workouts: [] as WorkoutLog[], savedSessions: [] as SavedSession[], workoutPlan: null as WorkoutPlan | null, sleepLogs: [] as SleepLog[], routines: [] as Routine[], milestones: [] as Milestone[], bodyLogs: [] as BodyLog[], biomarkers: [] as BiomarkerLog[], progressPhotos: [] as ProgressPhoto[], appSettings: { ...DEFAULT_APP_SETTINGS } });
+export const DEFAULT_APP_SETTINGS: AppSettingsState = { language: 'English', unitSystem: 'metric', navigationStyle: 'floating', soundEffects: true, soundVolume: 0.7, dayCutoffHour: 0, dynamicCalories: true, fastingTracker: false, glassSizeMl: 250, waterUnit: 'ml', homeNutrients: [], wakingTime: '8:00 AM', sleepingTime: '11:00 PM', reminderFrequency: 3, automaticReminders: true, healthSourcePriority: ['Apple Health', 'Health Connect', 'Phone'] };
+export const emptyExtras = () => ({ sleepLogs: [] as SleepLog[], routines: [] as Routine[], milestones: [] as Milestone[], bodyLogs: [] as BodyLog[], biomarkers: [] as BiomarkerLog[], progressPhotos: [] as ProgressPhoto[], appSettings: { ...DEFAULT_APP_SETTINGS } });
 // PostgREST caps each response. Read every page so long-lived diaries remain complete.
 async function readRows(table: string, userId: string, order: string) {
   if (!supabase) throw new Error('Cloud sync is not configured.');
@@ -92,6 +92,11 @@ export async function removeFood(userId: string, id: string): Promise<void> {
 export async function saveWeight(userId: string, weight: WeightLog): Promise<void> {
   if (!supabase) return;
   const { error } = await supabase.from('weight_logs').upsert({ id: weight.id, user_id: userId, logged_date: weight.date, weight_kg: weight.weight, note: weight.note ?? null }, { onConflict: 'user_id,logged_date' });
+  if (error) throw new Error(error.message);
+}
+export async function removeWeight(userId: string, date: string): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.from('weight_logs').delete().eq('user_id', userId).eq('logged_date', date);
   if (error) throw new Error(error.message);
 }
 export async function saveGoals(userId: string, goals: Goals, profile: Profile): Promise<void> {

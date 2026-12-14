@@ -24,7 +24,7 @@ async function setToken(token: string | null): Promise<void> {
   if (token) await SecureStore.setItemAsync(TOKEN_KEY, token, OPTIONS);
   else await SecureStore.deleteItemAsync(TOKEN_KEY, OPTIONS);
 }
-async function call(path: string, init: RequestInit = {}, auth = false): Promise<Record<string, unknown>> {
+async function call(path: string, init: RequestInit = {}, auth = false, timeoutMs = 30000): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(init.headers as Record<string, string> | undefined) };
   if (auth) {
     const token = await getToken();
@@ -32,12 +32,20 @@ async function call(path: string, init: RequestInit = {}, auth = false): Promise
     headers.Authorization = `Bearer ${token}`;
   }
   let response: Response;
-  try { response = await fetch(`${CALORIE_API_URL}${path}`, { ...init, headers }); }
-  catch { throw new Error('Could not reach the Oakawol server. Check your internet and try again.'); }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try { response = await fetch(`${CALORIE_API_URL}${path}`, { ...init, headers, signal: init.signal ?? controller.signal }); }
+  catch {
+    if (controller.signal.aborted) throw new Error('AI jawab dene me zyada time le raha hai. Phir se bhejo dabao. Tumhara message dobara nahi banega.');
+    throw new Error('Oakawol server tak message nahi pahuncha. Internet check karke Phir se bhejo dabao.');
+  } finally { clearTimeout(timer); }
   let body: Record<string, unknown> = {};
   try { body = await response.json() as Record<string, unknown>; } catch { /* empty */ }
   if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : 'Request failed. Please try again.');
   return body;
+}
+export async function oracleSessionToken(): Promise<string | null> {
+  return getToken();
 }
 export async function requestEmailOtp(email: string): Promise<void> {
   await call('/auth/otp/request', { method: 'POST', body: JSON.stringify({ email: email.trim().toLowerCase() }) });
@@ -126,6 +134,24 @@ export async function oracleSetWeeklyReportPreference(enabled: boolean): Promise
   return body.weeklyReportEmail !== false;
 }
 
+export async function oracleGenerateFoodSprite(name: string): Promise<string> {
+  const body = await call('/food-sprite', { method: 'POST', body: JSON.stringify({ name }) }, true);
+  if (typeof body.key !== 'string' || !/^[a-f0-9]{64}$/.test(body.key)) throw new Error('Cute food image is not available.');
+  return body.key;
+}
+export async function oracleDownloadFoodSpriteDataUri(key: string): Promise<string> {
+  const token = await getToken();
+  if (!token) throw new Error('Sign in again.');
+  let response: Response;
+  try {
+    response = await fetch(`${CALORIE_API_URL}/food-sprite/${encodeURIComponent(key)}`, { headers: { Authorization: `Bearer ${token}` } });
+  } catch { throw new Error('Could not reach the Oakawol server.'); }
+  if (!response.ok) throw new Error('This cute food image is not available.');
+  const mime = response.headers.get('content-type')?.split(';')[0] || 'image/png';
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
 /**
  * Server scanner transport. The Gemini key stays on Oracle; the app only
  * sends the meal photo, recording, or text with its Oakawol session token.
@@ -160,4 +186,116 @@ export async function oracleScannerRequest(
       : 'The server scanner could not finish. Please try again.');
   }
   return payload;
+}
+
+export interface ChatMessage { id: string; role: 'user' | 'assistant'; content: string; createdAt: number; clientMessageId?: string; conversationId?: string }
+
+export type ChatMode = 'fast' | 'smart';
+export interface ChatConversation {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  lastMessage: string | null;
+}
+export interface ChatImageInput { mimeType: string; dataBase64: string }
+export interface OracleSendChatOptions {
+  conversationId?: string | null;
+  mode?: ChatMode;
+  image?: ChatImageInput;
+}
+export interface OracleSendChatResult {
+  reply: string;
+  messages: ChatMessage[];
+  conversationId: string | null;
+  conversation: ChatConversation | null;
+  provider: string | null;
+  modeUsed: ChatMode | 'photo' | null;
+  smartAvailable: boolean;
+  model?: string;
+  duplicate?: boolean;
+}
+
+export async function oracleChatHistory(): Promise<ChatMessage[]> {
+  const body = await call('/chat/history', {}, true);
+  return Array.isArray(body.messages) ? body.messages as ChatMessage[] : [];
+}
+export async function oracleClearChatHistory(): Promise<void> {
+  await call('/chat/history', { method: 'DELETE' }, true);
+}
+export async function oracleChatConversations(): Promise<{ conversations: ChatConversation[]; smartAvailable: boolean }> {
+  const body = await call('/chat/conversations', {}, true);
+  return {
+    conversations: Array.isArray(body.conversations) ? body.conversations as ChatConversation[] : [],
+    smartAvailable: body.smartAvailable === true,
+  };
+}
+export async function oracleCreateChatConversation(): Promise<ChatConversation> {
+  const body = await call('/chat/conversations', { method: 'POST', body: '{}' }, true);
+  const conversation = body.conversation as ChatConversation | undefined;
+  if (!conversation?.id) throw new Error('Nayi baat shuru nahi ho pa rahi. Thodi der baad try karo.');
+  return conversation;
+}
+export async function oracleChatConversationMessages(id: string): Promise<{ conversation: ChatConversation | null; messages: ChatMessage[]; smartAvailable: boolean }> {
+  const body = await call(`/chat/conversations/${encodeURIComponent(id)}`, {}, true);
+  return {
+    conversation: (body.conversation as ChatConversation | undefined) ?? null,
+    messages: Array.isArray(body.messages) ? body.messages as ChatMessage[] : [],
+    smartAvailable: body.smartAvailable === true,
+  };
+}
+export async function oracleRenameChatConversation(id: string, title: string): Promise<ChatConversation> {
+  const body = await call(`/chat/conversations/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ title }),
+  }, true);
+  const conversation = body.conversation as ChatConversation | undefined;
+  if (!conversation?.id) throw new Error('Naam badla nahi ja pa raha. Thodi der baad try karo.');
+  return conversation;
+}
+export async function oracleDeleteChatConversation(id: string): Promise<void> {
+  await call(`/chat/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);
+}
+export async function oracleSendChat(
+  message: string,
+  context: string,
+  sessionId: string,
+  clientMessageId: string,
+  options: OracleSendChatOptions = {},
+): Promise<OracleSendChatResult> {
+  const payload: Record<string, unknown> = { message, context, sessionId, clientMessageId };
+  if (options.conversationId) payload.conversationId = options.conversationId;
+  if (options.mode) payload.mode = options.mode;
+  if (options.image) payload.image = options.image;
+  const body = await call('/chat', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }, true, 90000);
+  if (typeof body.reply !== 'string' || !body.reply.trim()) throw new Error('AI se khaali jawab aaya. Phir se bhejo dabao. Tumhara message dobara nahi banega.');
+  const conversation = (body.conversation as ChatConversation | undefined) ?? null;
+  const modeUsed = body.modeUsed === 'fast' || body.modeUsed === 'smart' || body.modeUsed === 'photo'
+    ? body.modeUsed
+    : null;
+  return {
+    reply: body.reply,
+    messages: Array.isArray(body.messages) ? body.messages as ChatMessage[] : [],
+    conversationId: typeof body.conversationId === 'string' ? body.conversationId : conversation?.id ?? null,
+    conversation,
+    provider: typeof body.provider === 'string' ? body.provider : null,
+    modeUsed,
+    smartAvailable: body.smartAvailable === true,
+    model: typeof body.model === 'string' ? body.model : undefined,
+    duplicate: body.duplicate === true ? true : undefined,
+  };
+}
+export async function oracleTranscribeChatAudio(mimeType: string, audioBase64: string): Promise<string> {
+  const body = await call('/chat/transcribe', {
+    method: 'POST',
+    body: JSON.stringify({ mimeType, audioBase64 }),
+  }, true, 90000);
+  if (typeof body.transcript !== 'string' || !body.transcript.trim()) {
+    throw new Error('Kuch suna nahi gaya. Phir se bolo.');
+  }
+  return body.transcript;
 }

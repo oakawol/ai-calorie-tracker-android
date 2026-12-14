@@ -16,24 +16,41 @@
     },
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "backgroundColor": "#0A0A0F",
+    "backgroundColor": "#1B1220",
     "icon": "./assets/icon.png",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "app.reshape.nutrition",
-      "icon": "./assets/icon.png"
+      "icon": "./assets/icon.png",
+      "entitlements": {
+        "com.apple.security.application-groups": [
+          "group.app.reshape.nutrition.widget"
+        ]
+      }
     },
     "android": {
       "package": "app.reshape.nutrition",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#6C4424"
-      }
+      },
+      "permissions": [
+        "android.permission.health.READ_STEPS",
+        "android.permission.health.READ_DISTANCE",
+        "android.permission.health.READ_EXERCISE",
+        "android.permission.health.READ_ACTIVE_CALORIES_BURNED",
+        "android.permission.health.READ_WEIGHT",
+        "android.permission.health.READ_SLEEP",
+        "android.permission.health.WRITE_NUTRITION",
+        "android.permission.health.WRITE_WEIGHT",
+        "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
     },
     "web": {
       "bundler": "metro",
       "output": "single",
-      "name": "Oakawol Calorie Tracker \u2014 Nutrition, in balance.",
+      "name": "Oakawol Calorie Tracker — Nutrition, in balance.",
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
@@ -57,31 +74,59 @@
           "enableBackgroundRecording": false
         }
       ],
-      "expo-notifications",
+      [
+        "expo-notifications",
+        {
+          "enableBackgroundRemoteNotifications": true
+        }
+      ],
       [
         "@kingstinct/react-native-healthkit",
         {
-          "NSHealthShareUsageDescription": "Allow Oakawol Calorie Tracker to read steps, active energy, weight, sleep, and workouts from Apple Health.",
+          "NSHealthShareUsageDescription": "Allow Oakawol Calorie Tracker to read steps, walking distance, workouts, active energy, weight, and sleep from Apple Health.",
           "NSHealthUpdateUsageDescription": "Allow Oakawol Calorie Tracker to save logged nutrition and weight to Apple Health.",
-          "background": false
+          "background": true
         }
       ],
       "expo-asset",
       [
         "expo-image-picker",
         {
-          "photosPermission": "Allow Oakawol Calorie Tracker to choose meal and progress photos from your gallery. Photos stay private to your account."
+          "photosPermission": "Allow Oakawol Calorie Tracker to choose photos and save chat photos to your gallery."
         }
       ],
-      "expo-updates"
+      "expo-updates",
+      "./plugins/withOakawolWidget.js",
+      "react-native-health-connect",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "compileSdkVersion": 36,
+            "targetSdkVersion": 36,
+            "minSdkVersion": 26
+          }
+        }
+      ],
+      "expo-video",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Allow Oakawol Calorie Tracker to choose photos and save chat photos to your gallery.",
+          "savePhotosPermission": "Allow Oakawol Calorie Tracker to save chat photos to your gallery.",
+          "granularPermissions": [
+            "photo"
+          ]
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true
     },
     "splash": {
-      "image": "./assets/icon.png",
+      "image": "./assets/splash-logo.png",
       "resizeMode": "contain",
-      "backgroundColor": "#181226"
+      "backgroundColor": "#1B1220"
     }
   }
 }

@@ -8,7 +8,7 @@ import { useNutrition } from '../../src/store';
 import { smoothWeightTrend } from '../../shared/algorithms';
 import { calculateWeeklySummary, sumMacros } from '../../shared/nutrition';
 import { localDate, shiftDate } from '../../shared/dates';
-import { getHealthStatus, readHealthSummary } from '../../src/services/healthKit';
+import { getHealthStatus, readHealthSummary, HEALTH_PROVIDER_NAME } from '../../src/services/healthKit';
 import { hapticGoalCelebration, hapticTabSelect } from '../../src/utils/haptics';
 import WeeklyWrappedModal from '../WeeklyWrappedModal';
 import PixelGardenCard from '../PixelGardenCard';
@@ -30,7 +30,7 @@ export default function ProgressScreen() {
   const [biomarkerName, setBiomarkerName] = useState('');
   const [biomarkerValue, setBiomarkerValue] = useState('');
   const [steps, setSteps] = useState<number | null>(null);
-  const [stepsNote, setStepsNote] = useState('Checking Apple Health for today steps.');
+  const [stepsNote, setStepsNote] = useState(`Checking ${HEALTH_PROVIDER_NAME} for today steps.`);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
   const camera = useRef<CameraView>(null);
@@ -65,22 +65,21 @@ export default function ProgressScreen() {
   const latestBody = [...n.bodyLogs].sort((a, b) => a.date.localeCompare(b.date)).at(-1);
   const latestPhoto = [...n.progressPhotos].sort((a, b) => a.date.localeCompare(b.date)).at(-1);
   const topFood = Object.entries(weekLogs.reduce<Record<string, number>>((acc, log) => { acc[log.name] = (acc[log.name] ?? 0) + 1; return acc; }, {})).sort((a, b) => b[1] - a[1])[0]?.[0];
-  const weekWorkouts = n.workouts.filter((workout) => workout.date >= shiftDate(today, -6) && workout.date <= today);
 
   const loadSteps = useCallback(async () => {
     try {
       const status = await getHealthStatus(n.user?.id);
       if (!status.enabled) {
         setSteps(null);
-        setStepsNote('Connect Apple Health in Settings to see real steps here. No step count is invented.');
+        setStepsNote(`Connect ${HEALTH_PROVIDER_NAME} in Settings to see real steps here. No step count is invented.`);
         return;
       }
       const summary = await readHealthSummary(today, n.user?.id);
       setSteps(summary.steps);
-      setStepsNote(summary.steps === null ? 'Apple Health shared no step reading for today.' : 'From Apple Health today.');
+      setStepsNote(summary.steps === null ? `${HEALTH_PROVIDER_NAME} shared no step reading for today.` : `From ${HEALTH_PROVIDER_NAME} today.`);
     } catch {
       setSteps(null);
-      setStepsNote('Apple Health steps could not load right now.');
+      setStepsNote(`${HEALTH_PROVIDER_NAME} steps could not load right now.`);
     }
   }, [n.user?.id, today]);
 
@@ -256,7 +255,7 @@ export default function ProgressScreen() {
 
       <Card>
         <Text style={s.label}>This week, in balance</Text>
-        <Text style={s.sub}>Based on {week.loggedDays} logged days. Missing days are not counted. {weekWorkouts.length} workouts logged this week.</Text>
+        <Text style={s.sub}>Based on {week.loggedDays} logged days. Missing days are not counted.</Text>
         {([['Protein', week.proteinAdherence, C.green], ['Carbs', week.carbsAdherence, C.blue], ['Fat', week.fatAdherence, C.yellow]] as const).map(([label, value, color]) => (
           <View key={label} style={{ gap: 10 }}>
             <View style={s.row}><Text style={s.sub}>{label}</Text><Text style={{ color, fontSize: 13 }}>{value}% adherence</Text></View>
@@ -283,7 +282,6 @@ export default function ProgressScreen() {
         loggedDays={week.loggedDays}
         avgCalories={week.average.calories}
         topFood={topFood}
-        workoutsDone={weekWorkouts.length}
         waterLitres={n.waterLogs.filter((log) => log.date >= shiftDate(today, -6)).reduce((sum, log) => sum + log.amountMl, 0) / 1000}
       />
 
